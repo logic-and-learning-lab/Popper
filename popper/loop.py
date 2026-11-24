@@ -185,7 +185,12 @@ def build_constraints_noiseless(settings, tester, state, unsatcore_finder, allsa
         with stats.duration('check subsumed and covers_too_few'):
             subsumed = subsumer.check_subsumed(pos_covered, prog_size)
             subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, prog_size)
-            covers_too_few = not subsumed and not subsumed_by_two and subsumer.check_covers_too_few(prog_size, pos_covered, prog, inconsistent=test_result.inconsistent)
+            covers_too_few = False
+            if not subsumed and not subsumed_by_two:
+                inconsistent = test_result.inconsistent
+                if not inconsistent and not (settings.recursion_enabled or settings.pi_enabled) and len(prog) == 1 and tp < state.min_pos_coverage:
+                    inconsistent = tester.test_prog_inconsistent(prog)
+                covers_too_few = subsumer.check_covers_too_few(prog_size, pos_covered, prog, inconsistent=inconsistent)
 
         if subsumed or subsumed_by_two or covers_too_few:
             add_spec = True

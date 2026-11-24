@@ -126,10 +126,12 @@ class Tester():
         inconsistent = False
 
         pos_covered = self._test_prog_pos(prog)
-        if self.num_neg > 0 and (len(prog) > 1 or pos_covered.any()):
-            inconsistent = self.test_prog_inconsistent(prog)
-
         tp = pos_covered.count(1)
+        if self.num_neg > 0 and (
+            len(prog) > 1
+            or (tp >= self.state.min_pos_coverage if not (self.settings.recursion_enabled or self.settings.pi_enabled) else pos_covered.any())
+        ):
+            inconsistent = self.test_prog_inconsistent(prog)
         fn = self.num_pos - tp
 
         return TestResult(
