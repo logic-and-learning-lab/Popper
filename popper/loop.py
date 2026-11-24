@@ -351,7 +351,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
         new_cons.extend(rec_cons)
         add_gen = add_gen or rec_add_gen
 
-    con_set, add_spec_, pruned_more_general_, _ = check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg)
+    con_set, add_spec_, pruned_more_general_, add_to_combiner__ = check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg)
     new_cons.extend(con_set)
     add_spec = add_spec or add_spec_
     pruned_more_general = pruned_more_general or pruned_more_general_
@@ -384,7 +384,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
     if not add_spec and not add_gen:
         new_cons.append((BANISH, prog))
 
-    add_to_combiner = (not too_few_tp) and (not too_many_fp) and (not is_recursive) and (not has_invention) and tp > prog_size and fp + prog_size < state.best_hypothesis_mdl and (not noisy_subsumed)
+    add_to_combiner = (not too_few_tp) and (not too_many_fp) and (not is_recursive) and (not has_invention) and tp > prog_size and fp + prog_size < state.best_hypothesis_mdl and (not noisy_subsumed) and add_to_combiner__
 
     return new_cons, add_to_combiner
 
