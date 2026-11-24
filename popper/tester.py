@@ -240,7 +240,7 @@ class Tester():
         if idx >= 0:
             pos_covered = self._intern_pool.lookup(idx)
             if self.settings.noisy:
-                return pos_covered.count(1) >= calc_prog_size(prog)
+                return pos_covered.count(1) > calc_prog_size(prog)
             if len(prog) == 1 and self.state.min_pos_coverage > 1:
                 return pos_covered.count(1) >= self.state.min_pos_coverage
             # Noiseless multi-rule queries only require one positive.
@@ -253,7 +253,7 @@ class Tester():
             _, ordered_body = self.parse_rule(rule)
 
             if self.settings.noisy:
-                return query_once('pos_succeeds_k(R, K)', {'R': f'{head_str}:-{ordered_body}', 'K': calc_rule_size(rule)})['truth']
+                return query_once('pos_succeeds_k(R, K)', {'R': f'{head_str}:-{ordered_body}', 'K': calc_rule_size(rule) + 1})['truth']
             else:
                 if self.state.min_pos_coverage == 1:
                     return bool_query(f'pos_index(_ID, {head_str}),{ordered_body}')
@@ -262,7 +262,7 @@ class Tester():
         else:
             with self.using(prog):
                 if self.settings.noisy:
-                    return query_once(f'covers_at_least_k_pos(K)',{'K':calc_prog_size(prog)})['truth']
+                    return query_once('covers_at_least_k_pos(K)', {'K': calc_prog_size(prog) + 1})['truth']
                 else:
                     return bool_query('sat')
 
