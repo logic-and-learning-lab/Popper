@@ -11,9 +11,9 @@ class UnsatCoreFinder:
         self.tester = tester
         self._seen_min_pos_coverage = tester.state.min_pos_coverage
 
-    def explain_incomplete(self, prog):
+    def explain_incomplete(self, prog, allow_headless=True):
         """Find and yield constraints based on minimal unsatisfiable subprograms."""
-        unsat_cores = self.explain_totally_incomplete(prog)
+        unsat_cores = self.explain_totally_incomplete(prog, allow_headless=allow_headless)
 
         for subprog, is_headless_unsat in unsat_cores:
             if self.settings.verbosity > 2:
@@ -38,21 +38,21 @@ class UnsatCoreFinder:
 
             yield (REDUNDANCY_CONSTRAINT2, [canonicalise(rule) for rule in subprog])
 
-    def explain_totally_incomplete(self, prog):
+    def explain_totally_incomplete(self, prog, allow_headless=True):
         """Entry point for the recursive unsat core search."""
         threshold = self.tester.state.min_pos_coverage
         if threshold != self._seen_min_pos_coverage:
             # Previously sufficient coverage may now fail the threshold.
             self.seen_prog_hash = CompactHashSet()
             self._seen_min_pos_coverage = threshold
-        return self.explain_totally_incomplete_aux(prog, set(), set())
+        return self.explain_totally_incomplete_aux(prog, set(), set(), allow_headless=allow_headless)
 
-    def explain_totally_incomplete_aux(self, prog, seen_unsat_theory, seen_raw_unsat):
+    def explain_totally_incomplete_aux(self, prog, seen_unsat_theory, seen_raw_unsat, allow_headless=True):
         """Recursive search for minimal unsatisfiable generalisations."""
         has_recursion = prog_is_recursive(prog)
         out = []
 
-        for subprog in generalisations(prog, allow_headless=True, recursive=has_recursion):
+        for subprog in generalisations(prog, allow_headless=allow_headless, recursive=has_recursion):
 
             # check we have not seen this subprog or a variant before
             prog_hash = canonicalise_prog_hash(subprog, self.settings.max_vars)
@@ -71,11 +71,11 @@ class UnsatCoreFinder:
                 continue
 
             if not self.prog_is_ok(subprog):
-                out.extend(self.explain_totally_incomplete_aux(subprog, seen_unsat_theory, seen_raw_unsat))
+                out.extend(self.explain_totally_incomplete_aux(subprog, seen_unsat_theory, seen_raw_unsat, allow_headless=allow_headless))
                 continue
 
             if self.tester.has_redundant_literal(subprog):
-                out.extend(self.explain_totally_incomplete_aux(subprog, seen_unsat_theory, seen_raw_unsat))
+                out.extend(self.explain_totally_incomplete_aux(subprog, seen_unsat_theory, seen_raw_unsat, allow_headless=allow_headless))
                 continue
 
             # Check satisfiability of the generalisation
@@ -93,7 +93,7 @@ class UnsatCoreFinder:
             seen_raw_unsat.add(raw_prog)
             seen_unsat_theory.add(subprog)
 
-            xs = self.explain_totally_incomplete_aux(subprog, seen_unsat_theory, seen_raw_unsat)
+            xs = self.explain_totally_incomplete_aux(subprog, seen_unsat_theory, seen_raw_unsat, allow_headless=allow_headless)
             if xs:
                 out.extend(xs)
             else:

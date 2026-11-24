@@ -174,7 +174,7 @@ def build_constraints_noiseless(settings, tester, state, unsatcore_finder, allsa
         # check whether a hypothesis has an unsat core
         if not has_invention:
             with stats.duration('find mucs'):
-                cons_ = tuple(unsatcore_finder.explain_incomplete(prog))
+                cons_ = tuple(unsatcore_finder.explain_incomplete(prog, allow_headless=(tp == 0)))
                 new_cons.extend(cons_)
                 pruned_more_general = len(cons_) > 0
 
@@ -295,7 +295,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
     # if the program does not cover any positive examples, check whether it has an unsat core
     if not has_invention and (tp < state.min_pos_coverage or tp <= prog_size):
         with stats.duration('find mucs'):
-            cons_ = tuple(unsatcore_finder.explain_incomplete(prog))
+            cons_ = tuple(unsatcore_finder.explain_incomplete(prog, allow_headless=(tp == 0)))
             new_cons.extend(cons_)
             pruned_more_general = len(cons_) > 0
 
