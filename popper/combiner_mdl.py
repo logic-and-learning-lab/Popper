@@ -153,9 +153,6 @@ class CombinerMDL:
         k_neg = self.coverage_neg.pop(prog_hash)
 
         self.state.success_sets_noise.discard((k_pos, k_neg))
-        if not k_neg.any():
-            if self.state.success_sets.pop(k_pos, None) is not None:
-                self.state.success_sets_version += 1
 
         del self.scores[prog_hash]
         del self.prog_lookup[prog_hash]
@@ -234,95 +231,56 @@ class CombinerMDL:
             assert(False)
 
         local_delete = set()
+        slack = 1 if self.settings.all_opt else 0
 
         # check whether we have already seen a program that covers these positives and negatives
         ignore_this_prog = (pos_covered, neg_covered) in self.state.success_sets_noise
 
-        # check whether new program is dominated by an older one
-        # old_pos ⊇ new_pos, old_neg ⊆ new_neg, old_size <= new_size
         if not ignore_this_prog:
-            # find programs that cover at least the same pos examples as new prog
-            s_pos = {ph for ph in self.coverage_pos if subset(pos_covered, self.coverage_pos[ph])}
+            for old_prog, old_pos in self.coverage_pos.items():
+                old_neg = self.coverage_neg[old_prog]
+                size1, tp1, fp1 = self.scores[old_prog]
 
-            for old_prog in s_pos:
-                n1 = self.coverage_neg[old_prog]
-                # check whether old program covers a subset of the negative examples
-                if subset(n1, neg_covered):
-                    # we can skip checking size because programs are considered in size order.
-                    ignore_this_prog = True
-                    break
+                if size1 + max(0, tp - tp1) + max(0, fp1 - fp) + slack <= prog_size:
+                    lost_pos_new = count_and(pos_covered, ~old_pos)
+                    if size1 + lost_pos_new + slack <= prog_size:
+                        added_neg_old = count_and(old_neg, ~neg_covered)
+                        if size1 + lost_pos_new + added_neg_old + slack <= prog_size:
+                            ignore_this_prog = True
+                            break
 
-        # find programs that cover at least the same neg examples as new prog
-        # new_pos ⊇ old_pos, new_neg ⊆ old_neg, new_size <= old_size
-        if not ignore_this_prog and (inconsistent or fp > 0):
-            s_neg = {ph for ph in self.coverage_neg if subset(neg_covered, self.coverage_neg[ph])}
-
-            for old_prog in s_neg:
-                # check whether old program covers a subset of the pos examples covered by the new prog
-                if subset(self.coverage_pos[old_prog], pos_covered):
-                    size1, tp1, fp1 = self.scores[old_prog]
-
-                    # if old prog is the same size then we can ignore the old prog
-                    if size1 == prog_size:
-                        local_delete.add(old_prog)
-                        continue
-
-                    # @AC, what is this? is it sound?
-                    if (tp - fp - prog_size) <= (tp1 - fp1 - size1):
-                        ignore_this_prog = True
-                        break
-
-                    # # print('ASDA1') OLD PROGRAM DOMINATES NEW PROGRAM ON SAME NEGATIVE COVERAGE
-                    # # same neg => same fp, so compare tp and size
-                    # if tp1 >= tp and size1 <= prog_size:
-                    #     print('ASDA1')
-                    #     ignore_this_prog = True
-                    #     break
-
-                    # # print('ASDA2') NEW PROGRAM DOMINATES OLD PROGRAM ON SAME NEGATIVE COVERAGE
-                    # if tp >= tp1 and prog_size <= size1:
-                    #     print('ASDA2')
-                    #     local_delete.add(old_prog)
+                if prog_size + max(0, tp1 - tp) + max(0, fp - fp1) + slack <= size1:
+                    lost_pos_old = count_and(old_pos, ~pos_covered)
+                    if prog_size + lost_pos_old + slack <= size1:
+                        added_neg_new = count_and(neg_covered, ~old_neg)
+                        if prog_size + lost_pos_old + added_neg_new + slack <= size1:
+                            local_delete.add(old_prog)
 
         # Only delete old candidates if their replacement will be retained.
         if ignore_this_prog:
+            if fp == 0:
+                if pos_covered not in self.state.success_sets or prog_size < self.state.success_sets[pos_covered]:
+                    self.state.success_sets[pos_covered] = prog_size
+                    self.state.success_sets_version += 1
             return False
 
-        # “If the new program is at least as good as an old one on positive coverage, and is no worse in size and FP, then delete the old one.”
-        if not inconsistent:
-            s_pos2 = {ph for ph in self.coverage_pos if subset(self.coverage_pos[ph], pos_covered)}
-            for prog1 in s_pos2:
-                size1, tp1, fp1 = self.scores[prog1]
-                # if size1 >= prog_size:
-                    # local_delete.add(prog1)
-
-                # --- ADDITION 3: SAFE SUBSUMPTION ---
-                # Only delete if new program is smaller/same AND no dirtier (FP).
-                # This prevents a small "dirty" rule from killing a larger "perfect" rule.
-                if size1 >= prog_size and fp1 >= fp:
-                    local_delete.add(prog1)
-
-        # if local_delete or ignore_this_prog:
-        #     print('OLD', local_delete, ignore_this_prog)
-
         for k in local_delete:
-            # assert(not ignore_this_prog)
             self._remove_prog(k)
 
-        if not ignore_this_prog:
-            self.state.success_sets_noise.add((pos_covered, neg_covered))
-            k = hash(prog)
+        self.state.success_sets_noise.add((pos_covered, neg_covered))
+        k = hash(prog)
 
-            self.coverage_pos[k] = pos_covered
-            self.coverage_neg[k] = neg_covered
-            self.scores[k] = (prog_size, tp, fp)
-            self.prog_lookup[k] = prog
+        self.coverage_pos[k] = pos_covered
+        self.coverage_neg[k] = neg_covered
+        self.scores[k] = (prog_size, tp, fp)
+        self.prog_lookup[k] = prog
 
-            if fp == 0:
+        if fp == 0:
+            if pos_covered not in self.state.success_sets or prog_size < self.state.success_sets[pos_covered]:
                 self.state.success_sets[pos_covered] = prog_size
                 self.state.success_sets_version += 1
 
-            return not ignore_this_prog
+        return True
 
     def filter_combine_programs(self, to_combine_set):
         xs = self.saved_progs | to_combine_set
