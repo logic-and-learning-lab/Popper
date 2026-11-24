@@ -71,10 +71,24 @@ class SubsumeChecker:
                 continue
 
             new_prog_size = calc_prog_size(new_prog)
+            # Any future specialisation of new_prog generated from this point has size >= search_depth
+            # (and already adds >= 1 literal over new_prog), so bound checks can use search_depth directly.
+            if (
+                not self.settings.joiner
+                and not self.settings.all_opt
+                and self.state.search_depth is not None
+                and new_prog_size < self.state.search_depth
+            ):
+                effective_size = self.state.search_depth
+                inconsistent_arg = False
+            else:
+                effective_size = new_prog_size
+                inconsistent_arg = None
+
             sub_prog_pos_covered = self.tester._test_prog_pos(new_prog)
-            subsumed = self.check_subsumed(sub_prog_pos_covered, new_prog_size)
-            subsumed_by_two = not subsumed and self.check_subsumed_by_two(sub_prog_pos_covered, new_prog_size)
-            covers_too_few = not subsumed and not subsumed_by_two and self.check_covers_too_few(new_prog_size, sub_prog_pos_covered, new_prog)
+            subsumed = self.check_subsumed(sub_prog_pos_covered, effective_size)
+            subsumed_by_two = not subsumed and self.check_subsumed_by_two(sub_prog_pos_covered, effective_size)
+            covers_too_few = not subsumed and not subsumed_by_two and self.check_covers_too_few(effective_size, sub_prog_pos_covered, new_prog, inconsistent=inconsistent_arg)
 
             if not (subsumed or subsumed_by_two or covers_too_few):
                 continue
