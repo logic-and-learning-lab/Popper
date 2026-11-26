@@ -374,7 +374,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
                 # seen_hyp_gen[fn + prog_size + mdl].append((prog, fn, fp))
             # print('seen_hyp_gen', format_prog(prog), fn, prog_size, mdl)
 
-        if add_gen:
+        if add_gen and (settings.recursion_enabled or settings.pi_enabled or not add_spec):
             new_cons.append((GENERALISATION, prog))
 
         if add_redund1:
