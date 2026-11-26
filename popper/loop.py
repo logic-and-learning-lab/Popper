@@ -184,7 +184,9 @@ def build_constraints_noiseless(settings, tester, state, unsatcore_finder, allsa
 
         with stats.duration('check subsumed and covers_too_few'):
             subsumed = subsumer.check_subsumed(pos_covered, prog_size)
-            subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, prog_size)
+            # An inconsistent rule needs at least one extra literal to become consistent
+            sub2_budget = prog_size + (1 if test_result.inconsistent and not settings.all_opt else 0)
+            subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, sub2_budget)
             covers_too_few = False
             if not subsumed and not subsumed_by_two:
                 inconsistent = test_result.inconsistent
