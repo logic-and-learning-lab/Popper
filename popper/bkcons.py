@@ -84,7 +84,7 @@ def build_props(settings, arities):
         l1 = f'prop({key},(P,Q)):- {sym_con} body_pred(P,{len(xs)}), body_pred(Q,{len(ys)}), type(P,({t_left})), type(Q,({t_right})), holds(P,({atom_left})), not {key}_aux((P,Q)).'
         l2 = f'{key}_aux((P,Q)):- {sym_con} body_pred(P,{len(xs)}), body_pred(Q,{len(ys)}), type(P,({t_left})), type(Q,({t_right})), holds(P,({atom_left})), holds(Q,({atom_right})).'
         props.extend([l1, l2])
-        cons.append(f':- prop({key},(P,Q)), body_literal(Rule,P,_,({atom_left})), body_literal(Rule,Q,_,({atom_right})).')
+        cons.append(f':- prop({key},(P,Q)), body_literal(Rule,P,{len(xs)},({atom_left})), body_literal(Rule,Q,{len(ys)},({atom_right})).')
 
         if not ys_set.issubset(xs_set):
             continue
@@ -98,7 +98,7 @@ def build_props(settings, arities):
         props.extend([l1, l2])
 
         checker = ','.join(f'valid_var(Rule,{v})' for v in ys_set)
-        cons.append(f':- prop({key},(P,Q)), body_literal(Rule,P,_,({atom_left})), body_literal(Rule,Q,_,({atom_right})), {checker}.')
+        cons.append(f':- prop({key},(P,Q)), body_literal(Rule,P,{len(xs)},({atom_left})), body_literal(Rule,Q,{len(ys)},({atom_right})), {checker}.')
 
     return props, cons
 
