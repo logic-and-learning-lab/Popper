@@ -75,7 +75,7 @@ def popper(settings):
 
         # TEST
         with stats.duration('test'):
-            test_result = test_prog(prog, prog_size)
+            test_result = test_prog(prog, prog_size, subsumer)
 
         if settings.verbosity > 3:
             if settings.noisy:
@@ -183,16 +183,29 @@ def build_constraints_noiseless(settings, tester, state, unsatcore_finder, allsa
         pos_covered = test_result.pos_covered
 
         with stats.duration('check subsumed and covers_too_few'):
-            subsumed = subsumer.check_subsumed(pos_covered, prog_size)
-            # An inconsistent rule needs at least one extra literal to become consistent
-            sub2_budget = prog_size + (1 if test_result.inconsistent and not settings.all_opt else 0)
-            subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, sub2_budget)
-            covers_too_few = False
-            if not subsumed and not subsumed_by_two:
-                inconsistent = test_result.inconsistent
-                if not inconsistent and not (settings.recursion_enabled or settings.pi_enabled) and len(prog) == 1 and tp < state.min_pos_coverage:
-                    inconsistent = tester.test_prog_inconsistent(prog)
-                covers_too_few = subsumer.check_covers_too_few(prog_size, pos_covered, prog, inconsistent=inconsistent)
+            if test_result.subsumed is True:
+                subsumed = True
+                subsumed_by_two = False
+                covers_too_few = False
+            else:
+                if test_result.subsumed is False:
+                    subsumed = False
+                    # Already checked at prog_size; only the +1 inconsistent budget can still fire
+                    if test_result.inconsistent and not settings.all_opt:
+                        subsumed_by_two = subsumer.check_subsumed_by_two(pos_covered, prog_size + 1)
+                    else:
+                        subsumed_by_two = False
+                else:
+                    subsumed = subsumer.check_subsumed(pos_covered, prog_size)
+                    # An inconsistent rule needs at least one extra literal to become consistent
+                    sub2_budget = prog_size + (1 if test_result.inconsistent and not settings.all_opt else 0)
+                    subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, sub2_budget)
+                covers_too_few = False
+                if not subsumed and not subsumed_by_two:
+                    inconsistent = test_result.inconsistent
+                    if not inconsistent and not (settings.recursion_enabled or settings.pi_enabled) and len(prog) == 1 and tp < state.min_pos_coverage:
+                        inconsistent = tester.test_prog_inconsistent(prog)
+                    covers_too_few = subsumer.check_covers_too_few(prog_size, pos_covered, prog, inconsistent=inconsistent)
 
         if subsumed or subsumed_by_two or covers_too_few:
             add_spec = True
@@ -308,18 +321,22 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
 
     # A clean rule of no greater size covering a superset of positives dominates this rule and its specialisations
     if not too_few_tp and state.success_sets:
-        with stats.duration('check subsumed and covers_too_few'):
-            subsumed = subsumer.check_subsumed(pos_covered, prog_size)
-            subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, prog_size)
+        if test_result.subsumed is not None:
+            is_subsumed = test_result.subsumed
+        else:
+            with stats.duration('check subsumed and covers_too_few'):
+                subsumed = subsumer.check_subsumed(pos_covered, prog_size)
+                subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, prog_size)
+                is_subsumed = subsumed or subsumed_by_two
 
-        if subsumed or subsumed_by_two:
+        if is_subsumed:
             add_spec = True
             noisy_subsumed = True
 
     if tp <= prog_size:
         add_spec = True
 
-    if not too_few_tp:
+    if not too_few_tp and fp is not None:
         orig_spec_size_ = min([tp, fp + prog_size])
         spec_size_ = orig_spec_size_
         # Any pool rule can stand in for a specialisation once size >= s0 + fp0 + missed + slack
@@ -337,7 +354,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
         elif len(prog) > 1 and spec_size_ < state.max_literals:
             spec_size = spec_size_
 
-    if too_few_tp or too_many_fp:
+    if too_few_tp or too_many_fp or fp is None:
         gen_size_ = fn + prog_size
     else:
         gen_size_ = min([fn + prog_size, num_pos - fp, state.best_hypothesis_mdl - mdl + num_pos + prog_size])
@@ -396,7 +413,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
     if not add_spec and not add_gen:
         new_cons.append((BANISH, prog))
 
-    add_to_combiner = (not too_few_tp) and (not too_many_fp) and (not is_recursive) and (not has_invention) and tp > prog_size and fp + prog_size < state.best_hypothesis_mdl and (not noisy_subsumed) and add_to_combiner__
+    add_to_combiner = (not too_few_tp) and (not too_many_fp) and (not noisy_subsumed) and (not is_recursive) and (not has_invention) and tp > prog_size and fp is not None and fp + prog_size < state.best_hypothesis_mdl and add_to_combiner__
 
     return new_cons, add_to_combiner
 

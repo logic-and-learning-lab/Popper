@@ -33,6 +33,7 @@ class TestResult(NamedTuple):
     mdl: int = None
     too_few_tp: bool = False
     too_many_fp: bool = False
+    subsumed: bool = None
 
 def bool_query(query):
     return query_once('term_string(_G, QStr), call(_G)', {'QStr': query})['truth']
@@ -122,16 +123,33 @@ class Tester():
             query_once(f'assert(timeout({EVAL_TIMEOUT})), fail')
 
     # main entry point for calling prolog without noise and we call this method for every program
-    def test_prog(self, prog, prog_size=None):
+    def test_prog(self, prog, prog_size=None, subsumer=None):
         inconsistent = False
+        subsumed = None
 
         pos_covered = self._test_prog_pos(prog)
         tp = pos_covered.count(1)
-        if self.num_neg > 0 and (
+        need_neg_test = self.num_neg > 0 and (
             len(prog) > 1
             or (tp >= self.state.min_pos_coverage if not (self.settings.recursion_enabled or self.settings.pi_enabled) else pos_covered.any())
-        ):
-            inconsistent = self.test_prog_inconsistent(prog)
+        )
+        if need_neg_test:
+            # Skip negative test if already subsumed by clean rule(s) (never skip when tp == num_pos)
+            if (
+                subsumer is not None
+                and len(prog) == 1
+                and tp < self.num_pos
+                and self.state.success_sets
+                and not self.settings.recursion_enabled
+                and not self.settings.pi_enabled
+                and not self.settings.joiner
+            ):
+                subsumed = (
+                    subsumer.check_subsumed(pos_covered, prog_size)
+                    or subsumer.check_subsumed_by_two(pos_covered, prog_size)
+                )
+            if not subsumed:
+                inconsistent = self.test_prog_inconsistent(prog)
         fn = self.num_pos - tp
 
         return TestResult(
@@ -142,17 +160,19 @@ class Tester():
             pos_covered=pos_covered,
             neg_covered=None,
             inconsistent=inconsistent,
-            conf_matrix=(tp, fn, None, None)
+            conf_matrix=(tp, fn, None, None),
+            subsumed=subsumed
         )
 
     # main entry point for calling prolog with noise
     # we call this method for every noisy program
-    def test_prog_noisy(self, prog, prog_size):
+    def test_prog_noisy(self, prog, prog_size, subsumer=None):
         settings = self.settings
         neg_covered = None
         too_few_tp = False
         too_many_fp = False
         inconsistent = False
+        subsumed = None
 
         if len(prog) == 1:
             # AC: we could push all this reasoning to Prolog to only need a single call
@@ -160,22 +180,37 @@ class Tester():
             tp = pos_covered.count(1)
 
             if tp > prog_size:
-                # maximum size of specialisations allowed
-                max_k_neg1 = min(settings.max_body - (prog_size - 1), self.state.max_literals - prog_size)
-                # Negatives may already be covered by other selected rules.
-                # Only the incumbent gives a context-independent FP cutoff.
-                max_k_neg2 = self.state.best_hypothesis_mdl - prog_size
-                max_k_neg = max(max_k_neg1, max_k_neg2)
-                neg_covered = []
-                if self.num_neg > 0:
-                    (rule,) = prog
-                    atom_str, body_str = self.parse_rule(rule)
-                    neg_covered = query_once('find_neg_firstn(K, R, S)', {'K': max_k_neg, 'R': f'{atom_str}:-{body_str}'})['S']
-                neg_covered = frozen_bits_from_indices(self.num_neg, neg_covered)
-                if neg_covered.count(1) == max_k_neg:
-                    too_many_fp = True
+                # Skip negative test if already subsumed by clean rule(s) (never skip when tp == num_pos)
+                if (
+                    subsumer is not None
+                    and tp < self.num_pos
+                    and self.state.success_sets
+                    and not settings.recursion_enabled
+                    and not settings.pi_enabled
+                    and not settings.joiner
+                ):
+                    subsumed = (
+                        subsumer.check_subsumed(pos_covered, prog_size)
+                        or subsumer.check_subsumed_by_two(pos_covered, prog_size)
+                    )
 
-                inconsistent = neg_covered.any()
+                if not subsumed:
+                    # maximum size of specialisations allowed
+                    max_k_neg1 = min(settings.max_body - (prog_size - 1), self.state.max_literals - prog_size)
+                    # Negatives may already be covered by other selected rules.
+                    # Only the incumbent gives a context-independent FP cutoff.
+                    max_k_neg2 = self.state.best_hypothesis_mdl - prog_size
+                    max_k_neg = max(max_k_neg1, max_k_neg2)
+                    neg_covered = []
+                    if self.num_neg > 0:
+                        (rule,) = prog
+                        atom_str, body_str = self.parse_rule(rule)
+                        neg_covered = query_once('find_neg_firstn(K, R, S)', {'K': max_k_neg, 'R': f'{atom_str}:-{body_str}'})['S']
+                    neg_covered = frozen_bits_from_indices(self.num_neg, neg_covered)
+                    if neg_covered.count(1) == max_k_neg:
+                        too_many_fp = True
+
+                    inconsistent = neg_covered.any()
             else:
                 too_few_tp = True
         else:
@@ -189,7 +224,7 @@ class Tester():
         tn = None
         mdl = None
 
-        if not too_few_tp:
+        if not too_few_tp and not subsumed:
             fp = neg_covered.count(1)
             tn = self.num_neg - fp
             mdl = mdl_score(fn, fp, prog_size)
@@ -205,7 +240,8 @@ class Tester():
             conf_matrix=(tp, fn, tn, fp),
             mdl=mdl,
             too_few_tp=too_few_tp,
-            too_many_fp=too_many_fp
+            too_many_fp=too_many_fp,
+            subsumed=subsumed
         )
 
     def test_prog_inconsistent(self, prog):
