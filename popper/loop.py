@@ -306,7 +306,8 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
             new_cons.extend(cons_)
             pruned_more_general = len(cons_) > 0
 
-    if tp > 0 and state.success_sets and fp == 0:
+    # A clean rule of no greater size covering a superset of positives dominates this rule and its specialisations
+    if not too_few_tp and state.success_sets:
         with stats.duration('check subsumed and covers_too_few'):
             subsumed = subsumer.check_subsumed(pos_covered, prog_size)
             subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, prog_size)

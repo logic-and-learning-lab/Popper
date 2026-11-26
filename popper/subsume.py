@@ -19,6 +19,8 @@ class SubsumeChecker:
         self._cached_sizes = None
         self._cached_counts = None
         self._cached_success_sets_version = -1
+        self._cached_by_count = None
+        self._cached_by_count_version = -1
 
     def _get_sorted_success_sets(self):
         if self.state.success_sets_version != self._cached_success_sets_version:
@@ -29,6 +31,14 @@ class SubsumeChecker:
             self._cached_success_sets_version = self.state.success_sets_version
         return self._cached_success_sets, self._cached_sizes, self._cached_counts
 
+    def _get_by_count_success_sets(self):
+        if self.state.success_sets_version != self._cached_by_count_version:
+            items = [(cov, cov.count(1)) for cov in self.state.success_sets]
+            items.sort(key=itemgetter(1), reverse=True)
+            self._cached_by_count = tuple(items)
+            self._cached_by_count_version = self.state.success_sets_version
+        return self._cached_by_count
+
     def check_subsumed(self, pos_covered, prog_size):
         success_sets = self.state.success_sets
 
@@ -36,7 +46,15 @@ class SubsumeChecker:
             # Joiner can learn larger rules than ones we have seen, so take program size into account.
             return ((pos_covered in success_sets and success_sets[pos_covered] <= prog_size) or any(size <= prog_size and subset(pos_covered, xs) for xs, size in success_sets.items()))
 
-        return pos_covered in success_sets or any(subset(pos_covered, xs) for xs in success_sets)
+        if pos_covered in success_sets:
+            return True
+        tp = pos_covered.count(1)
+        for xs, xs_count in self._get_by_count_success_sets():
+            if xs_count < tp:
+                break
+            if subset(pos_covered, xs):
+                return True
+        return False
 
     def subsumed_or_covers_too_few(self, prog, seen=None):
         if seen is None:
