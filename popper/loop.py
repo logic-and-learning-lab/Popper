@@ -320,8 +320,17 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
         add_spec = True
 
     if not too_few_tp:
-        spec_size_ = min([tp, fp + prog_size])
+        orig_spec_size_ = min([tp, fp + prog_size])
+        spec_size_ = orig_spec_size_
+        # Any pool rule can stand in for a specialisation once size >= s0 + fp0 + missed + slack
+        if not add_spec and len(prog) == 1 and not (settings.recursion_enabled or settings.pi_enabled):
+            max_legal = min(settings.max_body + 1, state.max_literals)
+            spec_size_ = combine_helper.best_pool_spec_bound(pos_covered, tp, orig_spec_size_, max_legal)
         if spec_size_ <= prog_size:
+            add_spec = True
+            if spec_size_ < orig_spec_size_:
+                noisy_subsumed = True
+        elif spec_size_ == prog_size + 1 and spec_size_ < orig_spec_size_:
             add_spec = True
         elif len(prog) == 1 and spec_size_ < settings.max_body + 1 and spec_size_ < state.max_literals:
             spec_size = spec_size_

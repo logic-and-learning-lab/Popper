@@ -132,6 +132,10 @@ class CombinerMDL:
 
         self.inconsistent = set()
 
+        self._pool_version = 0
+        self._p1_witnesses = None
+        self._p1_version = (-1, -1)
+
         # self.load_solver()
 
     def add_prog(self, prog, prog_size, test_result):
@@ -142,6 +146,7 @@ class CombinerMDL:
             if state.min_size is None:
                 state.min_size = prog_size
             self.to_combine.add(hash(prog))
+            self._pool_version += 1
 
     def _remove_prog(self, prog_hash):
         if prog_hash in self.saved_progs:
@@ -156,6 +161,65 @@ class CombinerMDL:
 
         del self.scores[prog_hash]
         del self.prog_lookup[prog_hash]
+        self._pool_version += 1
+
+    # Builds a cached list of previously seen rules (clean rules from success_sets
+    # plus rules in the combiner pool) sorted by the best specialisation size bound
+    # they could ever give for a new rule r
+    #
+    # Idea: if we swap a specialisation r' of r for a pool rule w of size s0 with
+    # fp0 false positives that misses `missed` of r's positives, w's extra MDL cost
+    # is at most s0 + fp0 + missed (plus 1 when ties must be kept, i.e. fp0 > 0 or
+    # missed > 0 or all_opt). So any r' of size >= s0 + fp0 + missed (+1) cannot
+    # beat w and can be pruned
+    #
+    # Example:
+    #   pool rule w has size 3, fp 1, covers {e1, e2, e3}
+    #   new rule r covers {e1, e2, e3, e4} (so w misses 1 positive: e4)
+    #   bound = 3 + 1 + 1 + 1 = 6, so we prune specialisations of r of size >= 6
+    #
+    # `key` is the minimum possible bound for w (assuming missed = 0) so
+    # best_pool_spec_bound can stop scanning as soon as key >= best
+    def _get_p1_witnesses(self):
+        version = (self.state.success_sets_version, self._pool_version)
+        if self._p1_version != version:
+            all_opt = self.settings.all_opt
+            witnesses = []
+            seen_clean = set()
+            for pos0, s0 in self.state.success_sets.items():
+                seen_clean.add(pos0)
+                key = s0 + (1 if all_opt else 0)
+                witnesses.append((key, s0, 0, pos0.count(1), pos0))
+            for pool in (self.saved_progs, self.to_combine):
+                for h in pool:
+                    s0, tp0, fp0 = self.scores[h]
+                    pos0 = self.coverage_pos[h]
+                    if fp0 == 0 and pos0 in seen_clean:
+                        continue
+                    key = s0 + fp0 + (1 if (all_opt or fp0 > 0) else 0)
+                    witnesses.append((key, s0, fp0, tp0, pos0))
+            witnesses.sort(key=lambda x: x[0])
+            self._p1_witnesses = tuple(witnesses)
+            self._p1_version = version
+        return self._p1_witnesses
+
+    def best_pool_spec_bound(self, pos_covered, tp, max_bound, max_legal):
+        best = max_bound
+        all_opt = self.settings.all_opt
+        for key, s0, fp0, tp0, pos0 in self._get_p1_witnesses():
+            if key >= best:
+                break
+            if key > max_legal and best > max_legal:
+                break
+            min_missed = tp - tp0 if tp > tp0 else 0
+            if s0 + fp0 + min_missed + (1 if (all_opt or fp0 > 0 or min_missed > 0) else 0) >= best:
+                continue
+            missed = tp - count_and(pos_covered, pos0)
+            slack = 1 if (all_opt or fp0 > 0 or missed > 0) else 0
+            bound = s0 + fp0 + missed + slack
+            if bound < best:
+                best = bound
+        return best
 
     def combine(self, size_change, last_combine_stage=False):        
         
