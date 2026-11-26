@@ -184,7 +184,9 @@ def build_constraints_noiseless(settings, tester, state, unsatcore_finder, allsa
 
         with stats.duration('check subsumed and covers_too_few'):
             subsumed = subsumer.check_subsumed(pos_covered, prog_size)
-            subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, prog_size)
+            # An inconsistent rule needs at least one extra literal to become consistent
+            sub2_budget = prog_size + (1 if test_result.inconsistent and not settings.all_opt else 0)
+            subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, sub2_budget)
             covers_too_few = False
             if not subsumed and not subsumed_by_two:
                 inconsistent = test_result.inconsistent
@@ -372,7 +374,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
                 # seen_hyp_gen[fn + prog_size + mdl].append((prog, fn, fp))
             # print('seen_hyp_gen', format_prog(prog), fn, prog_size, mdl)
 
-        if add_gen:
+        if add_gen and (settings.recursion_enabled or settings.pi_enabled or not add_spec):
             new_cons.append((GENERALISATION, prog))
 
         if add_redund1:
@@ -442,9 +444,9 @@ def check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned
     add_to_combiner_ = True
     with stats.duration('check_reducible1'):
         xs, pruned_smaller = allsatcore_finder.check_redundant_literal(prog)
-        if pruned_smaller:
-            pruned_more_general = True
         if xs:
+            # Any UNSAT constraint already bans this rule and its specialisations
+            pruned_more_general = True
             add_to_combiner_ = False
             add_spec = True
             for x in xs:
