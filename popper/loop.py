@@ -444,9 +444,9 @@ def check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned
     add_to_combiner_ = True
     with stats.duration('check_reducible1'):
         xs, pruned_smaller = allsatcore_finder.check_redundant_literal(prog)
-        if pruned_smaller:
-            pruned_more_general = True
         if xs:
+            # Any UNSAT constraint already bans this rule and its specialisations
+            pruned_more_general = True
             add_to_combiner_ = False
             add_spec = True
             for x in xs:
