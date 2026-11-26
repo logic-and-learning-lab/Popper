@@ -41,6 +41,8 @@ head_literal(0,P,A,Vars):-
     not type_mismatch(P,Vars).
 
 type_mismatch(P,Vars):-
+    body_pred(P,A),
+    vars(A,Vars),
     var_pos(Var,Vars,Pos),
     type(P,Types),
     pred_arg_type(P,Pos,T1),
