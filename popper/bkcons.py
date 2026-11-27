@@ -66,7 +66,7 @@ def build_props(settings, arities):
                 canon = canonicalise_vars(longer, shorter)
                 pairs.add((canon[0], canon[1]))
 
-    props, cons = [], []
+    props, cons = [], {}
     for xs, ys in sorted(pairs):
         xs_set, ys_set = set(xs), set(ys)
         left, right = ''.join(x.lower() for x in xs), ''.join(y.lower() for y in ys)
@@ -84,7 +84,7 @@ def build_props(settings, arities):
         l1 = f'prop({key},(P,Q)):- {sym_con} body_pred(P,{len(xs)}), body_pred(Q,{len(ys)}), type(P,({t_left})), type(Q,({t_right})), holds(P,({atom_left})), not {key}_aux((P,Q)).'
         l2 = f'{key}_aux((P,Q)):- {sym_con} body_pred(P,{len(xs)}), body_pred(Q,{len(ys)}), type(P,({t_left})), type(Q,({t_right})), holds(P,({atom_left})), holds(Q,({atom_right})).'
         props.extend([l1, l2])
-        cons.append(f':- prop({key},(P,Q)), body_literal(Rule,P,{len(xs)},({atom_left})), body_literal(Rule,Q,{len(ys)},({atom_right})).')
+        cons[key] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})).'
 
         if not ys_set.issubset(xs_set):
             continue
@@ -98,7 +98,7 @@ def build_props(settings, arities):
         props.extend([l1, l2])
 
         checker = ','.join(f'valid_var(Rule,{v})' for v in ys_set)
-        cons.append(f':- prop({key},(P,Q)), body_literal(Rule,P,{len(xs)},({atom_left})), body_literal(Rule,Q,{len(ys)},({atom_right})), {checker}.')
+        cons[key] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})), {checker}.'
 
     return props, cons
 
@@ -278,13 +278,31 @@ def deduce_bk_props(settings, solver):
     solver.add('props', [], '\n'.join(prog + [TIDY_OUTPUT] + new_props + ['#show prop/2.']))
     solver.ground([('props', [])])
     
-    props = []
+    props = {}
     with solver.solve(yield_=True) as handle:
         for m in handle:
             for atom in m.symbols(shown=True):
-                if atom.name == 'prop':
-                    props.append(str(atom) + '.')
-    return props + new_cons
+                if atom.match('prop', 2):
+                    props[atom] = None
+
+    for atom in props:
+        logger.debug(f'BKCON {atom}.')
+
+    facts, constraints = [], []
+    for atom in props:
+        key, predicates = atom.arguments
+        if not predicates.match('', 2):
+            # The legacy encoding also reads properties with a bare predicate
+            facts.append(f'{atom}.')
+            continue
+        p, q = predicates.arguments
+        # The built-in symmetry rules read prop(Key,(P,P))
+        if p == q:
+            facts.append(f'{atom}.')
+        body = new_cons.get(str(key))
+        if body is not None:
+            constraints.append(f':- {body.format(p=p, q=q)}')
+    return facts + constraints
 
 def get_bk_cons(settings, tester):
     """Main function to gather all BK-derived constraints."""
@@ -329,8 +347,6 @@ def get_bk_cons(settings, tester):
     logger.info(f'Loading BK cons')
     with stats.duration('bkcons'):
         results = deduce_bk_props(settings, base_solver)
-        for x in results:
-            if x.startswith('prop'): logger.debug(f'BKCON {x}')
         bkcons.extend(results)
 
     return bkcons
