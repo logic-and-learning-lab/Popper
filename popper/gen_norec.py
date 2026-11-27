@@ -130,7 +130,10 @@ class Generator:
             order_cons.append(f'appears(({prefix})):- body_literal(_,_,_,({xs2})), ordered_vars(({xs2}), ({xs1})).')
             order_cons.append(f'var_tuple(({prefix})):- body_pred(P,{arity}), vars({arity},Vars), not bad_body(P,Vars), not type_mismatch(P,Vars), ordered_vars(Vars,OrderedVars), OrderedVars=({xs1}).')
 
-            order_cons.append(f'var_member(V,({prefix})):-vars(_, Vars), Vars=({xs1}), var_member(V,Vars).')
+            # padded membership is only read by seen_lower, via lower/2, which requires var_tuple/1
+            # at max arity there is no padding, so the rule would be a tautology
+            if arity < max_arity:
+                order_cons.append(f'var_member(V,({prefix})):- var_tuple(({prefix})), var_member(V,({xs1})).')
 
         xs1 = ','.join(f'V{i}' for i in range(max_arity))
         for k in range(max_arity):
