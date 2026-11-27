@@ -128,9 +128,24 @@ def deduce_recalls(settings, solver):
 
     settings.recalls.update(all_recalls)
 
+    # Only bounds <= 4 become constraints. A bound on fixed positions S' is implied by an
+    # emitted bound on a strict subset S with recall(S) <= recall(S'): literals agreeing on S'
+    # also agree on S, so the S' group is inside the S group and can never be larger
+    emitted = {k: r for k, r in all_recalls.items() if r <= 4}
+
+    def implied(pred, key, recall):
+        fixed = {i for i, bit in enumerate(key) if bit}
+        for (pred2, key2), recall2 in emitted.items():
+            if pred2 != pred or len(key2) != len(key) or key2 == key or recall2 > recall:
+                continue
+            if {i for i, bit in enumerate(key2) if bit} < fixed:
+                logger.debug(f'recall {pred} {key} <= {recall} implied by {key2} <= {recall2}')
+                return True
+        return False
+
     out = []
-    for (pred, key), recall in all_recalls.items():
-        if recall > 4:
+    for (pred, key), recall in emitted.items():
+        if implied(pred, key, recall):
             continue
         arity = len(key)
         args = [f'V{i}' for i in range(arity)]
