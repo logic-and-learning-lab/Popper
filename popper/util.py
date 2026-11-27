@@ -319,6 +319,17 @@ class Settings:
 def generate_binary_strings(bit_count):
     return list(product((0,1), repeat=bit_count))[1:-1]
 
+def var_pos_rules(arities):
+    """Rules deriving var_pos/3 from vars/2, one per (arity, position).
+    Equivalent to emitting var_pos(X,Vars,I) for every vars(A,Vars) fact."""
+    rules = []
+    for arity in sorted(arities):
+        vs = [f'V{i}' for i in range(arity)]
+        tup = f'({vs[0]},)' if arity == 1 else f'({",".join(vs)})'
+        for i, v in enumerate(vs):
+            rules.append(f'var_pos({v},{tup},{i}) :- vars({arity},{tup}).')
+    return rules
+
 @lru_cache(50_000)
 def canonicalise(rule):
     head, body = rule

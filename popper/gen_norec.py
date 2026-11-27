@@ -1,7 +1,7 @@
 import re
 import clingo
 from importlib import resources
-from . util import GENERALISATION, SPECIALISATION, UNSAT, BANISH, Literal
+from . util import GENERALISATION, SPECIALISATION, UNSAT, BANISH, Literal, var_pos_rules
 from itertools import permutations
 from . import stats
 
@@ -90,9 +90,8 @@ class Generator:
         for arity in arities:
             for xs in permutations(range(self.settings.max_vars), arity):
                 encoding.append(f'vars({arity}, {tuple(xs)}).')
-                for i, x in enumerate(xs):
-                    encoding.append(f'var_pos({x}, {tuple(xs)}, {i}).')
                 encoding.append(f'ordered_vars({tuple(xs)},{tuple(sorted(xs))}).')
+        encoding.extend(var_pos_rules(arities))
 
         encoding.extend(self._build_ordering_constraints(arities))
 
