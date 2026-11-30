@@ -80,6 +80,13 @@ class Tester():
         if not settings.pi_enabled:
             consult('prog', f':- dynamic {settings.head_literal.predicate}/{len(settings.head_literal.arguments)}.')
 
+        # test_ex/1 is called once per example, so pick its definition once here:
+        # a time limit only when recursion is enabled (recursive programs can loop)
+        if settings.recursion_enabled:
+            consult('test_ex', f'test_ex(X) :- catch(call_with_time_limit({EVAL_TIMEOUT}, call(X)), time_limit_exceeded, false), !.')
+        else:
+            consult('test_ex', 'test_ex(X) :- call(X), !.')
+
         for x in [bk_pl_path, test_pl_path]:
             if os.name == 'nt': # if on Windows, SWI requires escaped directory separators
                 x = x.replace('\\', '\\\\')
@@ -119,9 +126,6 @@ class Tester():
         self.compact_pos_covered = CompactHashTable(np.int32, compact_cache_capacity)
         self.compact_prog_inconsistent = CompactHashTable(np.uint8, compact_cache_capacity)
         self._intern_pool = IndexedInternPool()
-
-        if self.settings.recursion_enabled:
-            query_once(f'assert(timeout({EVAL_TIMEOUT})), fail')
 
     # main entry point for calling prolog without noise and we call this method for every program
     def test_prog(self, prog, prog_size=None, subsumer=None):
@@ -416,21 +420,6 @@ class Tester():
                     return self.reduce_inconsistent(subprog)
         return program
 
-
-    # def find_redundant_rules(self, prog):
-    #     base = []
-    #     step = []
-    #     for rule in prog:
-    #         if rule_is_recursive(rule):
-    #             step.append(rule)
-    #         else:
-    #             base.append(rule)
-    #     if len(base) > 1 and self.has_redundant_rule(base):
-    #         return self.find_redundant_rule_(base)
-    #     if len(step) > 1 and self.has_redundant_rule(step):
-    #         return self.find_redundant_rule_(step)
-    #     return None
-
     def find_pointless_relations(self):
         settings = self.settings
         keep = set()
@@ -484,3 +473,20 @@ class Tester():
                     pointless.add(b)
 
         return pointless
+
+
+# ========== UNUSED CODE ==========
+
+    # def find_redundant_rules(self, prog):
+    #     base = []
+    #     step = []
+    #     for rule in prog:
+    #         if rule_is_recursive(rule):
+    #             step.append(rule)
+    #         else:
+    #             base.append(rule)
+    #     if len(base) > 1 and self.has_redundant_rule(base):
+    #         return self.find_redundant_rule_(base)
+    #     if len(step) > 1 and self.has_redundant_rule(step):
+    #         return self.find_redundant_rule_(step)
+    #     return None
