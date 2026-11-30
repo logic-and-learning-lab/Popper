@@ -80,14 +80,14 @@ class Tester():
         if not settings.pi_enabled:
             consult('prog', f':- dynamic {settings.head_literal.predicate}/{len(settings.head_literal.arguments)}.')
 
-        for x in [exs_pl_path, bk_pl_path, test_pl_path]:
+        for x in [bk_pl_path, test_pl_path]:
             if os.name == 'nt': # if on Windows, SWI requires escaped directory separators
                 x = x.replace('\\', '\\\\')
             logger.info(f'Consulting {x}')
             consult(x)
 
         logger.info(f'Loading examples')
-        query_once('load_examples')
+        query_once('load_example_file(Path)', {'Path': exs_pl_path})
 
         neg_literal = Literal('neg_fact', tuple(range(len(self.settings.head_literal.arguments))))
         self.neg_fact_str = format_literal_janus(neg_literal)
@@ -108,8 +108,9 @@ class Tester():
                 print(e)
 
         logger.info(f'Determining number of examples')
-        self.num_pos = query_once('findall(_K, pos_index(_K, _Atom), _S), length(_S, N)')['N']
-        self.num_neg = query_once('findall(_K, neg_index(_K, _Atom), _S), length(_S, N)')['N']
+        counts = query_once('example_counts(NumPos, NumNeg)')
+        self.num_pos = counts['NumPos']
+        self.num_neg = counts['NumNeg']
 
         self.pos_examples_ = ones(self.num_pos)
         self.empty_pos_covered = frozenbitarray(self.num_pos)

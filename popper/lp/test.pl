@@ -2,39 +2,41 @@
 :- dynamic
     neg_index/2.
 
-load_examples:-
-    load_pos,
-    load_neg.
+% No transaction/1: a load error aborts Popper, so partial facts are never used.
+% transaction/1 cost ~1.3x load time on 7.2M negatives. A caller that recovers
+% from load errors can query transaction(load_example_file(Path)) instead.
+load_example_file(Path) :-
+    setup_call_cleanup(open(Path, read, Stream),
+                       read_examples(Stream, 0, 0),
+                       close(Stream)).
+
+read_examples(Stream, PosId, NegId) :-
+    read_term(Stream, Example, []),
+    (   Example == end_of_file
+    ->  true
+    ;   ground(Example), Example = pos(Atom), callable(Atom)
+    ->  assertz(pos_index(PosId, Atom)),
+        NextPosId is PosId + 1,
+        read_examples(Stream, NextPosId, NegId)
+    ;   ground(Example), Example = neg(Atom), callable(Atom)
+    ->  assert_neg_example(NegId, Atom),
+        NextNegId is NegId - 1,
+        read_examples(Stream, PosId, NextNegId)
+    ;   domain_error(ground_example_fact, Example)
+    ).
+
+example_counts(NumPos, NumNeg) :-
+    (predicate_property(pos_index(_, _), number_of_clauses(NumPos)) -> true ; NumPos = 0),
+    predicate_property(neg_index(_, _), number_of_clauses(NumNeg)).
 
 get_pos(S):-
     findall(K, pos_index(K, _Atom), S).
 
-load_pos:-
-    current_predicate(pos/1),!,
-    findall(X, pos(X), Pos),
-    assert_pos_aux(Pos,0).
-load_pos.
-
-load_neg:-
-    current_predicate(neg/1),!,
-    findall(X, neg(X), Neg),
-    assert_neg_aux(Neg,0).
-load_neg.
-
-assert_pos_aux([],_).
-assert_pos_aux([H|T],I1):-
-    assertz(pos_index(I1, H)),
-    I2 is I1+1,
-    assert_pos_aux(T,I2).
-
-assert_neg_aux([],_).
-assert_neg_aux([H|T],I1):-
-    assertz(neg_index(I1, H)),
-    H=..[_|Args],
-    NegFact=..[neg_fact|Args],
-    assertz(NegFact),
-    I2 is I1-1,
-    assert_neg_aux(T,I2).
+assert_neg_example(Id, Atom) :-
+    assertz(neg_index(Id, Atom)),
+    Atom =.. [_Predicate | Args],
+    NegFact =.. [neg_fact | Args],
+    assertz(NegFact).
 
 %%%%%%%%%% EXAMPLE TESTING %%%%%%%%%%
 
@@ -170,7 +172,7 @@ redundant_literal_str(S) :-
 
 %% ========== FUNCTIONAL CHECKS ==========
 non_functional:-
-    pos(Atom),
+    pos_index(_, Atom),
     non_functional(Atom),!.
 
 %% %% ========== REDUNDANCY CHECKS ==========
