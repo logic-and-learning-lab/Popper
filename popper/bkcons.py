@@ -194,12 +194,19 @@ def deduce_recalls(settings, atoms):
         subset_str = ','.join(v for v, k in zip(args, key) if k == 0)
         fixer_str = format_tuple(v if k else '_' for v, k in zip(args, key))[1:-1]
         args_str = format_tuple(args)[1:-1]
-        # With no bound position the fixed literal would be all wildcards, e.g. p(_,_). The count
-        # already implies such a literal exists, so clause(Rule) is enough to bind Rule
-        if any(key):
-            fixed = f'body_literal(Rule,{pred},{arity},({fixer_str}))'
+        # The fixed literal, e.g. p(V0,_), only binds Rule and the bound variables, because the
+        # count already implies such a literal exists. Its wildcards make gringo add projection
+        # atoms that become solver variables. So, with no bound position or a recall of 1, bind
+        # the variables with facts instead: clause(Rule) and var(V) for each bound V. The bound
+        # variables differ because the arguments of a literal are distinct. A recall above 1
+        # keeps the literal, since clasp can then compile the count into larger circuits
+        bound = [v for v, k in zip(args, key) if k]
+        if not bound or recall == 1:
+            guard = ['clause(Rule)'] + [f'var({v})' for v in bound]
+            guard += [f'{a}!={b}' for a, b in combinations(bound, 2)]
+            fixed = ','.join(guard)
         else:
-            fixed = 'clause(Rule)'
+            fixed = f'body_literal(Rule,{pred},{arity},({fixer_str}))'
         con = f':- {fixed}, #count{{{subset_str}: body_literal(Rule,{pred},{arity},({args_str}))}} > {recall}.'
         out.append(con)
     return out
