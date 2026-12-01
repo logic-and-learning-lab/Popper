@@ -195,7 +195,7 @@ def deduce_recalls(settings, atoms):
         fixer_str = format_tuple(v if k else '_' for v, k in zip(args, key))[1:-1]
         args_str = format_tuple(args)[1:-1]
         
-        con = f':- body_literal(Rule,{pred},_,({fixer_str})), #count{{{subset_str}: body_literal(Rule,{pred},_,({args_str}))}} > {recall}.'
+        con = f':- body_literal(Rule,{pred},{arity},({fixer_str})), #count{{{subset_str}: body_literal(Rule,{pred},{arity},({args_str}))}} > {recall}.'
         out.append(con)
     return out
 
@@ -322,7 +322,7 @@ def deduce_non_singletons(settings, solver):
                 continue
             # The conditions are listed in variable order so the constraint text is the same in every run
             conditions = ','.join(f'singleton({v})' for v in args if v in singleton_vars)
-            cons.append(f':- body_literal(_, {p}, _, {format_args(args)}), {conditions}.')
+            cons.append(f':- body_literal(_, {p}, {arity[p]}, {format_args(args)}), {conditions}.')
             emitted[p].add(singleton_vars)
     # Sorted so the order does not depend on the iteration order of settings.body_preds
     return sorted(cons)
