@@ -40,6 +40,5 @@ type(diamond,(load,)).
 type(hexagon,(load,)).
 type(inverted_triangle,(load,)).
 
-:-
-    clause(C),
-    #count{V : var_type(C,V,train)} != 1.
+%% the train variable in the head is the only train variable allowed in a rule
+unique_type(train).

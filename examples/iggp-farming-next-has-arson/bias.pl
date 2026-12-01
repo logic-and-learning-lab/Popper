@@ -293,4 +293,5 @@ type(true_step,(ex,int)).
 type(true_year_first_player,(ex,agent)).
 type(true_year_second_player,(ex,agent)).
 
-:- clause(C), #count{V : clause_var(C,V),var_type(C,V,ex)} != 1.
+%% the ex variable in the head is the only ex variable allowed in a rule
+unique_type(ex).

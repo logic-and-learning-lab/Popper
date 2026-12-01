@@ -5,6 +5,7 @@
 #defined direction_/3.
 #defined type/2.
 #defined non_datalog/0.
+#defined unique_type/1.
 
 #show body_literal/4.
 
@@ -48,6 +49,17 @@ type_mismatch(P,Vars):-
     pred_arg_type(P,Pos,T1),
     fixed_var_type(Var,T2),
     T1 != T2.
+
+%% unique_type(T): the head's T variable is the only variable of type T in a clause
+%% so every body argument of type T must be that variable
+type_mismatch(P,Vars):-
+    pred_arg_type(P,Pos,T),
+    unique_type(T),
+    fixed_var_type(HeadVar,T),
+    body_pred(P,A),
+    vars(A,Vars),
+    var_pos(Var,Vars,Pos),
+    Var != HeadVar.
 
 %% THERE IS A CLAUSE IF THERE IS A HEAD LITERAL
 clause(C):-

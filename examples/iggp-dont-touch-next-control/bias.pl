@@ -53,4 +53,5 @@ type(succ,(mypos,mypos)).
 type(true_cell,(ex,mypos,mypos,cell_type)).
 type(true_control,(ex,agent)).
 
-:- clause(C), #count{V : var_type(C,V,ex)} != 1.
+%% the ex variable in the head is the only ex variable allowed in a rule
+unique_type(ex).

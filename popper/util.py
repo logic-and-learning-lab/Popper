@@ -316,6 +316,12 @@ class Settings:
                     logger.out(f'WARNING: MISSING BODY TYPE FOR {p}')
                     exit()
 
+        for x in solver.symbolic_atoms.by_signature('unique_type', arity=1):
+            t = x.symbol.arguments[0].name
+            if self.head_types is None or self.head_types.count(t) != 1:
+                logger.out(f'ERROR: unique_type({t}) needs exactly one head argument of type {t}')
+                exit()
+
 def generate_binary_strings(bit_count):
     return list(product((0,1), repeat=bit_count))[1:-1]
 

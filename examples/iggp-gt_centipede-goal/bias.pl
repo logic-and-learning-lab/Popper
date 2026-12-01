@@ -105,4 +105,5 @@ type(true_blackPayoff,(ex,int)).
 type(true_control,(ex,agent)).
 type(true_whitePayoff,(ex,int)).
 
-:- clause(C), #count{V : var_type(C,V,ex)} != 1.
+%% the ex variable in the head is the only ex variable allowed in a rule
+unique_type(ex).

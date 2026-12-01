@@ -40,4 +40,5 @@ type(lhs,(piece,)).
 type(rhs,(piece,)).
 type(strange,(piece,)).
 
-:- clause(C), #count{V : var_type(C,V,state)} != 1.
+%% the state variable in the head is the only state variable allowed in a rule
+unique_type(state).

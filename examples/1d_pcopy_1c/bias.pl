@@ -53,5 +53,5 @@ type(v7, (value,)).
 type(v8, (value,)).
 type(v9, (value,)).
 
-%% BECAUSE WE DO NOT LEARN FROM INTERPRETATIONS
-:- clause(C), #count{V : var_type(C,V,ex)} != 1.
+%% the ex variable in the head is the only ex variable allowed in a rule
+unique_type(ex).

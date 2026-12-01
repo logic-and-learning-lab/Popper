@@ -73,5 +73,6 @@ type(succ,(int,int)).
 type(true_at,(ex,int,int,obj)).
 type(true_target,(ex,int,int)).
 
-:- clause(C), #count{V : var_type(C,V,ex)} != 1.
+%% the ex variable in the head is the only ex variable allowed in a rule
+unique_type(ex).
 

@@ -171,4 +171,5 @@ type(time_step_9, (time_step,)).
 type(true_cell,(ex,mypos,mypos,cell_type)).
 type(true_step,(ex,time_step)).
 
-:- clause(C), #count{V : var_type(C,V,ex)} != 1.
+%% the ex variable in the head is the only ex variable allowed in a rule
+unique_type(ex).

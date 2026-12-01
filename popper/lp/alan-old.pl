@@ -10,7 +10,11 @@
 #defined enable_pi/0.
 #defined enable_recursion/0.
 #defined non_datalog/0.
+#defined unique_type/1.
 #defined custom_max_size/1.
+
+%% unique_type(T): every clause has exactly one variable of type T
+:- clause(C), unique_type(T), #count{V : var_type(C,V,T)} != 1.
 
 #show body_literal/4.
 

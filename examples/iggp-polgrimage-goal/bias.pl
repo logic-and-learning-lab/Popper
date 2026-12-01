@@ -109,4 +109,5 @@ type(true_moves,(ex,agent,int)).
 type(true_phase,(ex,agent,phase_list)).
 type(true_pilgrim,(ex,agent,mypos,mypos)).
 
-:- clause(C), #count{V : var_type(C,V,ex)} != 1.
+%% the ex variable in the head is the only ex variable allowed in a rule
+unique_type(ex).
