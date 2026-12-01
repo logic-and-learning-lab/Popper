@@ -4,6 +4,7 @@
 
 import string
 import clingo
+import numpy as np
 from collections import defaultdict
 from itertools import permutations, combinations
 from . util import generate_binary_strings
@@ -41,15 +42,14 @@ def uses_in_order(xs, ys):
     zs = set(xs) | set(ys)
     return zs == ALPHABET_CACHE[len(zs)]
 
-TIDY_OUTPUT = """
-#defined body_literal/4.
-#defined clause_var/2.
-#defined var_type/3.
-#defined clause/1.
-"""
+def prop_patterns(settings, arities):
+    """Return every variable pattern (xs, ys) to check between pairs of body predicates.
 
-def build_props(settings, arities):
-    """Generate potential properties (functional dependencies, etc.) between predicates."""
+    A pattern names the arguments of a predicate P (xs) and a predicate Q (ys).
+    For instance, (A,B) and (B,C) means that the second argument of P is the first
+    argument of Q. Every pattern shares at least one variable. Variables are renamed
+    A, B, C, ... in order of first appearance, so each pattern is generated once.
+    """
     myvars = tuple(string.ascii_uppercase[:settings.max_vars])
 
     pairs = set()
@@ -60,70 +60,112 @@ def build_props(settings, arities):
             for ys in permutations(candidate_vars, a2):
                 if not connected(xs, ys) or not uses_in_order(xs, ys):
                     continue
-                
-                # Canonicalize to handle symmetries
+
+                # Canonicalise to handle symmetries
                 longer, shorter = sorted([xs, ys], key=len, reverse=True)
                 canon = canonicalise_vars(longer, shorter)
                 pairs.add((canon[0], canon[1]))
+    return sorted(pairs)
 
-    props, cons = [], {}
-    for xs, ys in sorted(pairs):
+def prop_constraints(patterns):
+    """Return {key: template}, the constraint to add for each property that holds."""
+    cons = {}
+    for xs, ys in patterns:
         xs_set, ys_set = set(xs), set(ys)
         left, right = ''.join(x.lower() for x in xs), ''.join(y.lower() for y in ys)
-
-        t_left = format_tuple(f'T{x}' for x in xs)[1:-1]
-        t_right = format_tuple(f'T{y}' for y in ys)[1:-1]
         atom_left = format_tuple(xs)[1:-1]
         ys_masked = [y if y in xs_set else '_' for y in ys]
         atom_right = format_tuple(ys_masked)[1:-1]
 
-        # IMPLIES NOT: P(xs) => not Q(ys)
-        key = f'not_{left}_{right}'
-        sym_con = 'P<Q,' if xs == ys else ''
-
-        l1 = f'prop({key},(P,Q)):- {sym_con} body_pred(P,{len(xs)}), body_pred(Q,{len(ys)}), type(P,({t_left})), type(Q,({t_right})), holds(P,({atom_left})), not {key}_aux((P,Q)).'
-        l2 = f'{key}_aux((P,Q)):- {sym_con} body_pred(P,{len(xs)}), body_pred(Q,{len(ys)}), type(P,({t_left})), type(Q,({t_right})), holds(P,({atom_left})), holds(Q,({atom_right})).'
-        props.extend([l1, l2])
-        cons[key] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})).'
+        # IMPLIES NOT: P(xs) => not Q(ys). A rule with both literals is unsatisfiable.
+        cons[f'not_{left}_{right}'] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})).'
 
         if not ys_set.issubset(xs_set):
             continue
 
-        # IMPLIES: P(xs) => Q(ys) (only when ys variables are a subset of xs variables)
-        key = f'{left}_{right}'
-        sym_con = 'P!=Q,' if xs == ys else ''
-
-        l1 = f'prop({key},(P,Q)):- {sym_con} body_pred(P,{len(xs)}), body_pred(Q,{len(ys)}), type(P,({t_left})), type(Q,({t_right})), holds(P,({atom_left})), holds(Q,({atom_right})), not {key}_aux((P,Q)).'
-        l2 = f'{key}_aux((P,Q)):- {sym_con} body_pred(P,{len(xs)}), body_pred(Q,{len(ys)}), type(P,({t_left})), type(Q,({t_right})), holds(P,({atom_left})), not holds(Q,({atom_right})).'
-        props.extend([l1, l2])
-
+        # IMPLIES: P(xs) => Q(ys). Q(ys) is redundant in a rule that contains P(xs).
         checker = ','.join(f'valid_var(Rule,{v})' for v in ys_set)
-        cons[key] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})), {checker}.'
+        cons[f'{left}_{right}'] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})), {checker}.'
+    return cons
 
-    return props, cons
+def read_body_atoms(settings, solver):
+    """Return {pred: rows}, each body predicate's ground atoms as an (n, arity) int array.
 
-def deduce_recalls(settings, solver):
-    """Deduce maximum recalls for body predicates to prune search space."""
-    if solver is None:
-        return []
+    Each argument symbol is replaced by an integer id. The ids are shared across
+    predicates and positions, so two ids are equal exactly when their symbols are equal.
+    The recall, type and property checks all read these arrays. Therefore each check
+    works on integers and none of them walks clingo's atoms again.
+    """
+    ids = {}
+    atoms = {}
+    for p, a in settings.body_preds:
+        flat = []
+        num_atoms = 0
+        for atom in solver.symbolic_atoms.by_signature(p, arity=a):
+            num_atoms += 1
+            for arg in atom.symbol.arguments:
+                flat.append(ids.setdefault(arg, len(ids)))
+        atoms[p] = np.array(flat, dtype=np.int64).reshape(num_atoms, a)
+    return atoms
 
-    counts = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
-    counts_all = defaultdict(int)
+def max_group_sizes(rows, masks):
+    """Return {mask: recall} for one predicate.
 
-    for pred, arity in settings.body_preds:
-        binary_strings = generate_binary_strings(arity)
-        for atom in solver.symbolic_atoms.by_signature(pred, arity=arity):
-            counts_all[pred] += 1
-            args = [str(arg) for arg in atom.symbol.arguments]
-            for var_subset in binary_strings:
-                key = tuple(args[i] for i, bit in enumerate(var_subset) if bit)
-                counts[pred][var_subset][key] += 1
+    rows has one row per ground atom, with each argument as an integer id. The atoms
+    are distinct. A mask is a 0/1 tuple that marks each argument position as bound (1)
+    or free (0). The recall of a mask is the largest number of atoms that agree on
+    every bound position. The recall is therefore the most answers that a call with
+    those positions bound can return.
 
+    For instance, take edge(a,b), edge(a,c), and edge(b,c) with mask (1,0). The first
+    argument groups the atoms as a: 2 atoms and b: 1 atom. The recall is 2.
+    """
+    num_atoms, arity = rows.shape
+
+    # Renumber each column to 0..k-1, where k is the number of distinct ids in the
+    # column. Small column values keep the combined keys below small.
+    dense, sizes = [], []
+    for c in range(arity):
+        uniq, inv = np.unique(rows[:, c], return_inverse=True)
+        dense.append(inv.reshape(-1).astype(np.int64))
+        sizes.append(len(uniq))
+
+    out = {}
+    for mask in masks:
+        # Combine the bound columns into one key per atom, like the digits of a number
+        # in a mixed base. Two atoms get the same key exactly when they agree on every
+        # bound position. span is the number of possible keys.
+        key = np.zeros(num_atoms, dtype=np.int64)
+        span = 1
+        for c in range(arity):
+            if mask[c]:
+                key = key * sizes[c] + dense[c]
+                span *= sizes[c]
+        # The recall is the size of the largest group of equal keys. bincount counts
+        # every possible key with an array of length span. If span is too large for
+        # that array, np.unique sorts the keys and counts only the keys that occur.
+        if span <= (1 << 26):
+            out[mask] = int(np.bincount(key, minlength=1).max())
+        else:
+            out[mask] = int(np.unique(key, return_counts=True)[1].max())
+    return out
+
+def deduce_recalls(settings, atoms):
+    """Deduce the maximum recall of each body predicate to prune the search space.
+
+    atoms is {pred: rows} from read_body_atoms.
+    """
     all_recalls = {}
     for pred, arity in settings.body_preds:
-        all_recalls[(pred, (0,) * arity)] = counts_all[pred]
-        for var_subset, key_map in counts[pred].items():
-            recall = max(key_map.values(), default=0)
+        rows = atoms[pred]
+        num_atoms = len(rows)
+        # Nothing bound: a call can return every atom of the predicate.
+        all_recalls[(pred, (0,) * arity)] = num_atoms
+        if num_atoms == 0:
+            continue
+        # generate_binary_strings skips the all-free mask, set above. It also skips the
+        # all-bound mask, whose recall is 1 because the atoms are distinct.
+        for var_subset, recall in max_group_sizes(rows, generate_binary_strings(arity)).items():
             all_recalls[(pred, var_subset)] = recall
 
     settings.recalls.update(all_recalls)
@@ -157,17 +199,23 @@ def deduce_recalls(settings, solver):
         out.append(con)
     return out
 
-def deduce_type_cons(settings, solver):
-    """Deduce constraints based on the number of objects of each type."""
-    if not settings.body_types or solver is None:
+def deduce_type_cons(settings, atoms):
+    """Deduce constraints from the number of objects of each type.
+
+    atoms is {pred: rows} from read_body_atoms. Assume a type has n objects and
+    n <= max_vars. Then a rule can use at most n distinct variables of that type.
+    """
+    if not settings.body_types:
         return []
 
+    # The objects of a type are the distinct ids in the argument positions of that type
     type_objects = defaultdict(set)
     for pred, arity in settings.body_preds:
-        for atom in solver.symbolic_atoms.by_signature(pred, arity=arity):
-            for i, arg in enumerate(atom.symbol.arguments):
-                arg_type = settings.body_types[pred][i]
-                type_objects[arg_type].add(str(arg))
+        rows = atoms[pred]
+        if len(rows) == 0:
+            continue
+        for i in range(arity):
+            type_objects[settings.body_types[pred][i]].update(np.unique(rows[:, i]).tolist())
 
     cons = []
     for arg_type, objects in type_objects.items():
@@ -178,65 +226,66 @@ def deduce_type_cons(settings, solver):
     return cons
 
 def generate_singleton_encoding(max_size=4):
-    """Programmatically generate the ASP encoding for finding total argument combinations."""
-    lines = []
-    for n in range(1, max_size + 1):
-        suffix = str(n) if n > 1 else ""
-        lines.append(f"#show total{suffix}/{n+1}.")
+    """Return the ASP rules that find the total position sets of each body predicate.
 
+    A set of argument positions of P is total if P contains every combination of
+    domain values at those positions. The domain of a type is every value that occurs
+    in a position of that type. Positions I1 < ... < In are only checked when P has
+    more than n arguments. For instance, the rules for two positions are:
+
+        not_total2(P, I1, I2) :- pred(P, A), A > 2, I1 < I2, type(P, I1, T1), type(P, I2, T2),
+            domain(T1, X1), domain(T2, X2), not holds2(P, I1, I2, X1, X2).
+        total2(P, I1, I2) :- pred(P, A), A > 2, I1 < I2, type(P, I1, _), type(P, I2, _),
+            not not_total2(P, I1, I2).
+
+    not_total2 holds if some combination (X1, X2) is missing from P. total2 holds otherwise.
+    """
+    lines = []
     for n in range(1, max_size + 1):
         suffix = str(n) if n > 1 else ""
         indices = [f"I{i}" for i in range(1, n + 1)]
         types = [f"T{i}" for i in range(1, n + 1)]
-        vars = [f"X{i}" for i in range(1, n + 1)]
-        
+        values = [f"X{i}" for i in range(1, n + 1)]
         idx_str = ", ".join(indices)
-        type_str = ", ".join(f"type(P, {idx}, {t})" for idx, t in zip(indices, types))
-        domain_str = ", ".join(f"domain({t}, {v})" for t, v in zip(types, vars))
-        order_str = ", ".join(f"{indices[i]} < {indices[i+1]}" for i in range(n-1))
-        if order_str: order_str += ", "
-        
-        pred_cond = f"pred(P, A), A > {n}, " if n > 1 else "pred(P, _), "
-        
-        # not_totalN: There exists a combination of domain values not present in the predicate
-        not_total_rule = (f"not_total{suffix}(P, {idx_str}) :- {pred_cond}{order_str}{type_str}, "
-                         f"{domain_str}, not holds{suffix}(P, {idx_str}, {', '.join(vars)}).")
-        lines.append(not_total_rule)
-        
-        # totalN: For all domain values, a matching tuple exists in the predicate
-        type_simple_str = ", ".join(f"type(P, {idx}, _)" for idx in indices)
-        total_rule = (f"total{suffix}(P, {idx_str}) :- {pred_cond}{type_simple_str}, "
-                      f"{order_str}not not_total{suffix}(P, {idx_str}).")
-        lines.append(total_rule)
-        
+
+        # P has more than n arguments, and the positions are in increasing order
+        pred_cond = [f"pred(P, A), A > {n}"] if n > 1 else ["pred(P, _)"]
+        order = [f"{indices[i]} < {indices[i+1]}" for i in range(n - 1)]
+
+        # not_totalN: some combination of domain values is missing from P at these positions
+        not_total_body = (pred_cond + order
+                          + [f"type(P, {idx}, {t})" for idx, t in zip(indices, types)]
+                          + [f"domain({t}, {v})" for t, v in zip(types, values)]
+                          + [f"not holds{suffix}(P, {idx_str}, {', '.join(values)})"])
+        lines.append(f"not_total{suffix}(P, {idx_str}) :- {', '.join(not_total_body)}.")
+
+        # totalN: no combination is missing
+        total_body = (pred_cond + order
+                      + [f"type(P, {idx}, _)" for idx in indices]
+                      + [f"not not_total{suffix}(P, {idx_str})"])
+        lines.append(f"total{suffix}(P, {idx_str}) :- {', '.join(total_body)}.")
+
     return "\n".join(lines)
 
-def _process_total_atoms(solver, signature, arity, pred_lookup, seen, cons):
-    """Extract singleton constraints from grounded 'total' atoms."""
-    for atom in solver.symbolic_atoms.by_signature(signature, arity=arity):
-        p = str(atom.symbol.arguments[0])
-        indices = [int(arg.number) for arg in atom.symbol.arguments[1:]]
-        a = pred_lookup[p]
-        args = [f'V{i}' for i in range(a)]
-        total_vars = {args[idx] for idx in indices}
-        singletons_checked = frozenset(v for v in args if v not in total_vars)
-        
-        if not singletons_checked or any(x.issubset(singletons_checked) for x in seen[p]):
-            continue
-            
-        non_singletons = ','.join(f'singleton({v})' for v in singletons_checked)
-        con = f':- body_literal(_, {p}, _, {format_args(args)}), {non_singletons}.'
-        cons.append(con)
-        seen[p].add(singletons_checked)
-
 def deduce_non_singletons(settings, solver):
-    """Find combinations of arguments that cover the whole domain to prune redundant rules."""
+    """Deduce constraints that forbid body literals which cannot fail.
+
+    Assume a set of argument positions of P is total (see generate_singleton_encoding).
+    Assume also that every other variable of a P literal is a singleton, so it occurs
+    nowhere else in the rule. Then the literal holds whatever the values at the total
+    positions are. Therefore the literal is redundant, and a constraint forbids it.
+
+    For instance, suppose cell(R, C, V) contains a value for every row R and column C.
+    Then {R, C} is total, and the constraint forbids cell(R, C, V) when V is a singleton.
+    Sets of up to four positions are checked, from the largest set down. A constraint
+    is skipped if a larger total set of P already gave a constraint on fewer singletons.
+    """
     if not settings.body_types:
         return []
 
     max_arity = max((a for p, a in settings.body_preds), default=0)
     max_size = min(max_arity, 4) # Limit to 4 as in the original code
-    
+
     encoding = []
     for p, a in settings.body_preds:
         if a > 1:
@@ -246,9 +295,9 @@ def deduce_non_singletons(settings, solver):
             encoding.append(f'domain({t},X):- holds({p},{i},X).')
             encoding.append(f'type({p},{i},{t}).')
 
+        # holdsN(p, I1..In, X1..Xn): p has values X1..Xn at positions I1..In
         args = [f'V{i}' for i in range(a)]
         arg_str = ','.join(args)
-        
         for size in range(1, max_size + 1):
             pred_name = f"holds{size}" if size > 1 else "holds"
             for indices in combinations(range(a), size):
@@ -259,65 +308,100 @@ def deduce_non_singletons(settings, solver):
     solver.add('singletons', [], '\n'.join(encoding + [generate_singleton_encoding(max_size)]))
     solver.ground([('singletons', [])])
 
-    pred_lookup = {p: a for p, a in settings.body_preds}
-    seen, cons = defaultdict(set), []
+    arity = {p: a for p, a in settings.body_preds}
+    # emitted[p]: the singleton variable sets of the constraints already added for p
+    emitted, cons = defaultdict(set), []
     for n in range(max_size, 0, -1):
-        suffix = str(n) if n > 1 else ""
-        _process_total_atoms(solver, f'total{suffix}', n + 1, pred_lookup, seen, cons)
-    return cons
+        signature = f'total{n}' if n > 1 else 'total'
+        for atom in solver.symbolic_atoms.by_signature(signature, arity=n + 1):
+            p = atom.symbol.arguments[0].name
+            total = {arg.number for arg in atom.symbol.arguments[1:]}
+            args = [f'V{i}' for i in range(arity[p])]
+            singleton_vars = frozenset(v for i, v in enumerate(args) if i not in total)
+            if not singleton_vars or any(x <= singleton_vars for x in emitted[p]):
+                continue
+            # The conditions are listed in variable order so the constraint text is the same in every run
+            conditions = ','.join(f'singleton({v})' for v in args if v in singleton_vars)
+            cons.append(f':- body_literal(_, {p}, _, {format_args(args)}), {conditions}.')
+            emitted[p].add(singleton_vars)
+    # Sorted so the order does not depend on the iteration order of settings.body_preds
+    return sorted(cons)
 
-def deduce_bk_props(settings, solver):
-    """Deduce properties (props) in the main process."""
-    prog = []
-    arities = set()
+def deduce_bk_props(settings, atoms):
+    """Find the properties between pairs of body predicates P and Q that hold in the BK.
+
+    atoms is {pred: rows} from read_body_atoms. For each pattern (xs, ys) from
+    prop_patterns, there are two properties:
+      not_<xs>_<ys>(P,Q): P(xs) implies not Q(ys). P is non-empty, and no atom of P
+                          agrees with an atom of Q on the shared variables.
+      <xs>_<ys>(P,Q):     P(xs) implies Q(ys). Every variable of ys occurs in xs. P is
+                          non-empty, and every atom of P, projected onto ys, is an atom of Q.
+    Both properties require P and Q to have the same types on the shared variables.
+    If xs == ys, implies-not requires P < Q, because implies-not is symmetric. In the
+    same case, implies requires P != Q.
+
+    Each property is a set check on projections. A projection is the set of a
+    predicate's atoms restricted to some argument positions. Each projection is
+    computed once and reused, so no join is grounded. For instance, for the pattern
+    (A,B), (B,C), implies-not holds for (P,Q) if no second argument of a P atom is
+    the first argument of a Q atom.
+    """
+    arities = {a for _, a in settings.body_preds}
+    patterns = prop_patterns(settings, arities)
+    cons = prop_constraints(patterns)
+
+    # Each body predicate's atoms as a set of tuples of integer ids. The ids come from
+    # read_body_atoms, so atoms of different predicates can be compared.
+    rows, preds_by_arity = {}, defaultdict(list)
     for p, a in settings.body_preds:
-        arities.add(a)
-        prog.append(f'holds({p},{format_tuple([f"V{i}" for i in range(a)])}):- {p}{format_args([f"V{i}" for i in range(a)])}.')
-        prog.append(f'body_pred({p},{a}).')
-
-    if settings.head_types:
-        prog.append(f'type({settings.head_literal[0]},{format_tuple(settings.head_types)}).')
-    else:
-        types = (f't',) if len(settings.head_literal.arguments) == 1 else tuple(['t'] * len(settings.head_literal.arguments))
-        prog.append(f'type({settings.head_literal[0]},{format_tuple(types)}).')
-
+        rows[p] = set(map(tuple, atoms[p].tolist()))
+        preds_by_arity[a].append(p)
     if settings.body_types:
-        for pred, types in settings.body_types.items():
-            prog.append(f'type({pred},{format_tuple(types)}).')
+        types = {p: tuple(settings.body_types[p]) for p, _ in settings.body_preds}
     else:
-        for p, a in settings.body_preds:
-            types = (f't',) if a == 1 else tuple(['t'] * a)
-            prog.append(f'type({p},{format_tuple(types)}).')
+        types = {p: ('t',) * a for p, a in settings.body_preds}
+    symbol = {p: clingo.Function(p) for p, _ in settings.body_preds}
 
-    new_props, new_cons = build_props(settings, arities)
-    solver.add('props', [], '\n'.join(prog + [TIDY_OUTPUT] + new_props + ['#show prop/2.']))
-    solver.ground([('props', [])])
-    
-    props = {}
-    with solver.solve(yield_=True) as handle:
-        for m in handle:
-            for atom in m.symbols(shown=True):
-                if atom.match('prop', 2):
-                    props[atom] = None
+    # proj(p, cols) is the projection of p onto the argument positions cols
+    projections = {}
+    def proj(p, cols):
+        s = projections.get((p, cols))
+        if s is None:
+            s = projections[(p, cols)] = {tuple(r[c] for c in cols) for r in rows[p]}
+        return s
 
-    for atom in props:
-        logger.debug(f'BKCON {atom}.')
+    found = []
+    for xs, ys in patterns:
+        left, right = ''.join(x.lower() for x in xs), ''.join(y.lower() for y in ys)
+        pos_x = {v: i for i, v in enumerate(xs)}
+        # (P position, Q position) for every variable that P and Q share
+        shared = [(pos_x[y], j) for j, y in enumerate(ys) if y in pos_x]
+        p_shared = tuple(i for i, _ in shared)
+        q_shared = tuple(j for _, j in shared)
+        implies = set(ys) <= set(xs)
+        p_onto_ys = tuple(pos_x[y] for y in ys) if implies else None
+
+        for p in preds_by_arity[len(xs)]:
+            if not rows[p]:
+                continue
+            for q in preds_by_arity[len(ys)]:
+                if any(types[p][i] != types[q][j] for i, j in shared):
+                    continue
+                if (xs != ys or symbol[p] < symbol[q]) and proj(p, p_shared).isdisjoint(proj(q, q_shared)):
+                    found.append((f'not_{left}_{right}', p, q))
+                if implies and (xs != ys or p != q) and proj(p, p_onto_ys) <= rows[q]:
+                    found.append((f'{left}_{right}', p, q))
 
     facts, constraints = [], []
-    for atom in props:
-        key, predicates = atom.arguments
-        if not predicates.match('', 2):
-            # The legacy encoding also reads properties with a bare predicate
-            facts.append(f'{atom}.')
-            continue
-        p, q = predicates.arguments
+    for key, p, q in found:
+        logger.debug(f'BKCON prop({key},({p},{q})).')
         # The built-in symmetry rules read prop(Key,(P,P))
         if p == q:
-            facts.append(f'{atom}.')
-        body = new_cons.get(str(key))
-        if body is not None:
-            constraints.append(f':- {body.format(p=p, q=q)}')
-    return facts + constraints
+            facts.append(f'{clingo.Function("prop", [clingo.Function(key), clingo.Tuple_([symbol[p], symbol[q]])])}.')
+        constraints.append(f':- {cons[key].format(p=p, q=q)}')
+    # The constraint order can change which of several equally good programs the
+    # search finds first. Sorting makes the order independent of the loops above.
+    return sorted(facts) + sorted(constraints)
 
 def get_bk_cons(settings, tester):
     """Main function to gather all BK-derived constraints."""
@@ -342,9 +426,13 @@ def get_bk_cons(settings, tester):
     settings.datalog = True
     bkcons = []
 
+    # Read the body predicates' ground atoms once. The recall, type, and property
+    # checks all use them.
+    atoms = read_body_atoms(settings, base_solver)
+
     logger.info(f'Loading recalls')
     with stats.duration('recalls'):
-        recalls_cons = deduce_recalls(settings, base_solver)
+        recalls_cons = deduce_recalls(settings, atoms)
     for x in recalls_cons:
         logger.debug(f'recall: {x}')
     bkcons.extend(recalls_cons)
@@ -354,41 +442,41 @@ def get_bk_cons(settings, tester):
         logger.debug(f'singletons {x}')
     bkcons.extend(singletons)
 
-    type_cons = deduce_type_cons(settings, base_solver)
+    type_cons = deduce_type_cons(settings, atoms)
     for x in type_cons:
         logger.debug(f'type_con {x}')
     bkcons.extend(type_cons)
 
     logger.info(f'Loading BK cons')
     with stats.duration('bkcons'):
-        results = deduce_bk_props(settings, base_solver)
+        results = deduce_bk_props(settings, atoms)
         bkcons.extend(results)
 
     return bkcons
 
 def deduce_neg_example_recalls(settings, atoms):
-    # Jan Struyf, Hendrik Blockeel: Query Optimization in Inductive Logic Programming by Reordering Literals. ILP 2003: 329-346
+    """Set the recalls of neg_fact, the negative examples, in settings.recalls.
+
+    atoms has one entry per negative example: the list of its argument strings.
+    The recall of a mask is the largest number of distinct examples that agree on
+    every bound position (see max_group_sizes). The all-free mask counts every
+    example, duplicates included.
+
+    The recalls order the literals of a rule for testing, so they follow:
+    Jan Struyf, Hendrik Blockeel: Query Optimization in Inductive Logic Programming
+    by Reordering Literals. ILP 2003: 329-346
+    """
     arity = len(settings.head_literal.arguments)
-    binary_strings = generate_binary_strings(arity)
-    counts = {var_subset: defaultdict(set) for var_subset in binary_strings}
-
-    for var_subset in binary_strings:
-        d1 = counts[var_subset]
-        for args in atoms:
-            key = []
-            value = []
-            for i in range(arity):
-                if var_subset[i]:
-                    key.append(args[i])
-                else:
-                    value.append(args[i])
-            key = tuple(key)
-            value = tuple(value)
-            d1[key].add(value)
-
     pred = 'neg_fact'
-    all_recalls = {(pred, (0,)*arity): len(atoms)}
-    for args, d2 in counts.items():
-        all_recalls[(pred, args)] = max(len(xs) for xs in d2.values())
+    all_recalls = {(pred, (0,) * arity): len(atoms)}
+
+    # Replace each argument string by an integer id, then keep the distinct examples,
+    # because a duplicate example is not a separate answer
+    ids = {}
+    rows = np.array([[ids.setdefault(args[i], len(ids)) for i in range(arity)] for args in atoms],
+                    dtype=np.int64).reshape(len(atoms), arity)
+    rows = np.unique(rows, axis=0)
+    for var_subset, recall in max_group_sizes(rows, generate_binary_strings(arity)).items():
+        all_recalls[(pred, var_subset)] = recall
 
     settings.recalls.update(all_recalls)
