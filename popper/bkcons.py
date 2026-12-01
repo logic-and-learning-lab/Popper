@@ -194,8 +194,13 @@ def deduce_recalls(settings, atoms):
         subset_str = ','.join(v for v, k in zip(args, key) if k == 0)
         fixer_str = format_tuple(v if k else '_' for v, k in zip(args, key))[1:-1]
         args_str = format_tuple(args)[1:-1]
-        
-        con = f':- body_literal(Rule,{pred},{arity},({fixer_str})), #count{{{subset_str}: body_literal(Rule,{pred},{arity},({args_str}))}} > {recall}.'
+        # With no bound position the fixed literal would be all wildcards, e.g. p(_,_). The count
+        # already implies such a literal exists, so clause(Rule) is enough to bind Rule
+        if any(key):
+            fixed = f'body_literal(Rule,{pred},{arity},({fixer_str}))'
+        else:
+            fixed = 'clause(Rule)'
+        con = f':- {fixed}, #count{{{subset_str}: body_literal(Rule,{pred},{arity},({args_str}))}} > {recall}.'
         out.append(con)
     return out
 
