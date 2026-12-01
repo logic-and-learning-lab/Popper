@@ -177,8 +177,11 @@ var_type(C, Var, Type):-
     var_pos(Var,Vars,Pos),
     type(P,Types),
     type_pos(Types, Pos, Type).
+%% A variable has at most one type. Two types imply the variable occurs in the clause,
+%% so the guard uses the facts clause/1 and var/1 rather than clause_var/2
 :-
-    clause_var(C,Var),
+    clause(C),
+    var(Var),
     #count{Type : var_type(C,Var,Type)} > 1.
 
 deffo_safe(Rule, Var):-
