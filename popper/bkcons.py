@@ -327,6 +327,40 @@ def deduce_non_singletons(settings, solver):
     # Sorted so the order does not depend on the iteration order of settings.body_preds
     return sorted(cons)
 
+def redundant_exclusions(found):
+    """Return the (key, p, q) of implies-not properties that another found property implies.
+
+    An implies-not property for (P,Q) is fixed by S, the set of (P position, Q position)
+    pairs that share a variable. If no P atom agrees with a Q atom on S, none agrees on any
+    superset of S, and the constraint for S fires whenever the one for the superset does.
+    So a property is redundant if another one for the same predicates has a subset of S,
+    or the same S with the two literals swapped.
+    """
+    def flip(s):
+        return frozenset((j, i) for i, j in s)
+
+    # orient every property from the smaller predicate name to the larger one
+    groups = defaultdict(list)
+    for key, p, q, shared in found:
+        if shared is None:
+            continue
+        if p > q:
+            groups[(q, p)].append((flip(shared), key, p, q))
+        else:
+            groups[(p, q)].append((shared, key, p, q))
+
+    redundant = set()
+    for (p, q), entries in groups.items():
+        kept = []
+        for s, key, p1, q1 in sorted(entries, key=lambda e: (len(e[0]), sorted(e[0]))):
+            # with P == Q, swapping the literals turns S into flip(S)
+            forms = (s, flip(s)) if p == q else (s,)
+            if any(k <= f for k in kept for f in forms):
+                redundant.add((key, p1, q1))
+            else:
+                kept.append(s)
+    return redundant
+
 def deduce_bk_props(settings, atoms):
     """Find the properties between pairs of body predicates P and Q that hold in the BK.
 
@@ -388,16 +422,19 @@ def deduce_bk_props(settings, atoms):
                 if any(types[p][i] != types[q][j] for i, j in shared):
                     continue
                 if (xs != ys or symbol[p] < symbol[q]) and proj(p, p_shared).isdisjoint(proj(q, q_shared)):
-                    found.append((f'not_{left}_{right}', p, q))
+                    found.append((f'not_{left}_{right}', p, q, frozenset(shared)))
                 if implies and (xs != ys or p != q) and proj(p, p_onto_ys) <= rows[q]:
-                    found.append((f'{left}_{right}', p, q))
+                    found.append((f'{left}_{right}', p, q, None))
 
+    redundant = redundant_exclusions(found)
     facts, constraints = [], []
-    for key, p, q in found:
+    for key, p, q, _ in found:
         logger.debug(f'BKCON prop({key},({p},{q})).')
         # The built-in symmetry rules read prop(Key,(P,P))
         if p == q:
             facts.append(f'{clingo.Function("prop", [clingo.Function(key), clingo.Tuple_([symbol[p], symbol[q]])])}.')
+        if (key, p, q) in redundant:
+            continue
         constraints.append(f':- {cons[key].format(p=p, q=q)}')
     # The constraint order can change which of several equally good programs the
     # search finds first. Sorting makes the order independent of the loops above.
