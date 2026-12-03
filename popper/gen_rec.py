@@ -3,11 +3,9 @@ from pysat.card import *
 import clingo
 import operator
 import numbers
-import clingo.script
 from importlib import resources
 from collections import defaultdict
 from . util import rule_is_recursive, GENERALISATION, SPECIALISATION, UNSAT, REDUNDANCY_CONSTRAINT1, REDUNDANCY_CONSTRAINT2, TMP_ANDY, BANISH, Literal, var_pos_rules
-clingo.script.enable_python()
 from clingo import Function, Number, Tuple_
 from itertools import permutations
 from . import stats
@@ -52,7 +50,7 @@ class Generator:
         self.new_ground_cons = set()
 
         encoding = []
-        alan = resources.files(__package__).joinpath("lp/alan-old.pl").read_text()
+        alan = resources.files(__package__).joinpath("lp/alan-rec.pl").read_text()
         encoding.append(alan)
 
         with open(settings.bias_file) as f:
@@ -75,6 +73,24 @@ class Generator:
                 encoding.append(f'vars({arity}, {tuple(xs)}).')
                 encoding.append(f'ordered_vars({tuple(xs)},{tuple(sorted(xs))}).')
         encoding.extend(var_pos_rules(arities))
+
+        if settings.head_types:
+            type_encoding = set()
+            head_str_types = str(tuple(settings.head_types)).replace("'", "")
+            for i, x in enumerate(settings.head_types):
+                type_encoding.add(f'type_pos({head_str_types}, {i}, {x}).')
+            for pred, pred_types in settings.body_types.items():
+                str_types = str(tuple(pred_types)).replace("'", "")
+                for i, x in enumerate(pred_types):
+                    type_encoding.add(f'type_pos({str_types}, {i}, {x}).')
+            encoding.extend(type_encoding)
+
+        for pred, xs in settings.directions.items():
+            for i, v in xs.items():
+                if v == '+':
+                    encoding.append(f'direction_({pred}, {i}, in).')
+                if v == '-':
+                    encoding.append(f'direction_({pred}, {i}, out).')
 
 
         assert(not settings.pi_enabled)
