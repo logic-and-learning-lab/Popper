@@ -452,6 +452,23 @@ def deduce_bk_props(settings, atoms):
     # search finds first. Sorting makes the order independent of the loops above.
     return sorted(facts) + sorted(constraints)
 
+def find_type_unreachable_relations(settings):
+    """Body predicates whose types cannot connect to the head's types, so no rule can use them.
+    Skipped with predicate invention, as invented clauses have their own heads"""
+    if not settings.head_types or settings.pi_enabled:
+        return set()
+    reachable = set(settings.head_types)
+    changed = True
+    while changed:
+        changed = False
+        for p, _ in settings.body_preds:
+            ts = set(settings.body_types[p])
+            if ts & reachable and not ts <= reachable:
+                reachable |= ts
+                changed = True
+    return {(p, a) for p, a in settings.body_preds
+            if not set(settings.body_types[p]) <= reachable}
+
 def get_bk_cons(settings, tester):
     """Main function to gather all BK-derived constraints."""
     with open(settings.bk_file) as f:
@@ -461,6 +478,12 @@ def get_bk_cons(settings, tester):
     pointless = settings.pointless = tester.find_pointless_relations()
     for p, a in pointless:
         logger.info(f'Pointless relation: {p}/{a}')
+    # Remove type-unreachable predicates by the same route as pointless ones
+    unreachable = find_type_unreachable_relations(settings) - pointless
+    for p, a in sorted(unreachable):
+        logger.info(f'Type-unreachable relation: {p}/{a}')
+    pointless |= unreachable
+    for p, a in pointless:
         settings.body_preds.remove((p, a))
 
     base_solver = clingo.Control(['-Wnone'], logger=lambda code, msg: None)
