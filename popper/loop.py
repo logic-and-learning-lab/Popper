@@ -214,7 +214,7 @@ def build_constraints_noiseless(settings, tester, state, unsatcore_finder, allsa
             if not has_invention and not is_recursive:
                 with stats.duration('find most subsumed/covers_too_few'):
                     subsumed_progs = subsumer.subsumed_or_covers_too_few(prog, seen=set())
-                pruned_more_general = len(subsumed_progs) > 0
+                pruned_more_general = pruned_more_general or len(subsumed_progs) > 0
 
                 if not pruned_more_general and settings.verbosity > 2:
                     if subsumed:
