@@ -73,6 +73,7 @@ class Generator:
         for arity in arities:
             for xs in permutations(range(settings.max_vars), arity):
                 encoding.append(f'vars({arity}, {tuple(xs)}).')
+                encoding.append(f'ordered_vars({tuple(xs)},{tuple(sorted(xs))}).')
         encoding.extend(var_pos_rules(arities))
 
 
@@ -122,7 +123,7 @@ class Generator:
                 prefix = xs1
 
             order_cons.append(f'appears(Rule,({prefix})):- body_literal(Rule,_,_,({xs2})), ordered_vars(({xs2}), ({xs1})).')
-            order_cons.append(f'var_tuple(({prefix})):- body_pred(P,{arity}), vars({arity},Vars), not bad_body(P,Vars), not type_mismatch(P,Vars), ordered_vars(Vars,OrderedVars), OrderedVars=({xs1}).')
+            order_cons.append(f'var_tuple(({prefix})):- body_aux(P,{arity}), vars({arity},Vars), not bad_body(P,{arity},Vars), not type_mismatch(P,Vars), ordered_vars(Vars,OrderedVars), OrderedVars=({xs1}).')
             # padded membership is only read by seen_lower, via lower/2, which requires var_tuple/1
             # at max arity there is no padding, so the rule would be a tautology
             if arity < max_arity:
