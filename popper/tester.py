@@ -13,8 +13,8 @@ from . import logger
 import numpy as np
 from . compact_hash import CompactHashTable, IndexedInternPool
 
-# MAXIMUM TESTING TIME FOR A RECURSIVE HYPOTHESIS
-EVAL_TIMEOUT=0.001
+# MAXIMUM PROLOG INFERENCES FOR A RECURSIVE HYPOTHESIS
+EVAL_INFERENCE_LIMIT = 5000
 COMPACT_CACHE_EXPECTED_ENTRIES = 1_000_000
 
 def compact_capacity_for_entries(expected_entries):
@@ -81,9 +81,9 @@ class Tester():
             consult('prog', f':- dynamic {settings.head_literal.predicate}/{len(settings.head_literal.arguments)}.')
 
         # test_ex/1 is called once per example, so pick its definition once here:
-        # a time limit only when recursion is enabled (recursive programs can loop)
+        # a step limit only when recursion is enabled (recursive programs can loop)
         if settings.recursion_enabled:
-            consult('test_ex', f'test_ex(X) :- catch(call_with_time_limit({EVAL_TIMEOUT}, call(X)), time_limit_exceeded, false), !.')
+            consult('test_ex', f'test_ex(X) :- call_with_inference_limit(X, {EVAL_INFERENCE_LIMIT}, R), R \\== inference_limit_exceeded, !.')
         else:
             consult('test_ex', 'test_ex(X) :- call(X), !.')
 
