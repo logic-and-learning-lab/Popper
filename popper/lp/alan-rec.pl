@@ -245,6 +245,14 @@ var_type(C,Var,Type):-
 %% A RECURSIVE CLAUSE MUST HAVE MORE THAN ONE BODY LITERAL
 :- body_size(1,1).
 
+%% A RECURSIVE CLAUSE CANNOT CONTAIN ALL LITERALS OF THE BASE CLAUSE
+not_subsumed_by_base :-
+    body_literal(0,P,A,Vars),
+    not body_literal(1,P,A,Vars).
+:-
+    clause(1),
+    not not_subsumed_by_base.
+
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% ENSURES INPUT VARS ARE GROUND
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
