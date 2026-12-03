@@ -80,6 +80,9 @@ class Tester():
         if not settings.pi_enabled:
             consult('prog', f':- dynamic {settings.head_literal.predicate}/{len(settings.head_literal.arguments)}.')
 
+        # set by enable_tabling, once get_bk_cons has decided whether the BK is datalog
+        self.tabled = False
+
         # test_ex/1 is called once per example, so pick its definition once here:
         # a step limit only when recursion is enabled (recursive programs can loop)
         if settings.recursion_enabled:
@@ -381,6 +384,7 @@ class Tester():
 
     @contextmanager
     def using(self, prog):
+        """Load prog into Prolog for the duration of the block. Not re-entrant."""
 
         str_prog = [':- style_check(-singleton)']
 
@@ -399,12 +403,35 @@ class Tester():
             for p, a in current_clauses:
                 str_prog.append(f':- dynamic {p}/{a}')
 
+        if self.tabled:
+            # the table directives must precede the clauses
+            str_prog[1:1] = [f':- table {p}/{a}' for p, a in current_clauses]
+
         str_prog = '.\n'.join(str_prog) +'.'
         consult('prog', str_prog)
-        yield
-        for predicate, arity in current_clauses:
-            args = ','.join(['_'] * arity)
-            query_once(f"retractall({predicate}({args}))")
+        try:
+            yield
+        finally:
+            if self.tabled:
+                # no answers or tabling declarations may carry over to the next program
+                query_once('abolish_all_tables')
+                for predicate, arity in current_clauses:
+                    query_once(f'untable({predicate}/{arity})')
+            for predicate, arity in current_clauses:
+                args = ','.join(['_'] * arity)
+                query_once(f"retractall({predicate}({args}))")
+
+    def enable_tabling(self):
+        """Table recursive programs on datalog tasks. Call after get_bk_cons.
+
+        With finitely many constants tabled evaluation terminates, so no step
+        limit is needed and coverage is exact.
+        """
+        settings = self.settings
+        if not (settings.recursion_enabled and settings.datalog) or settings.pi_enabled:
+            return
+        self.tabled = True
+        consult('test_ex', 'test_ex(X) :- call(X), !.')
 
     def reduce_inconsistent(self, program):
         if len(program) < 3:
@@ -415,9 +442,9 @@ class Tester():
             # subprog = program[:i] + program[i+1:]
             if not prog_is_recursive(subprog):
                 continue
-            with self.using(subprog):
-                if self.test_prog_inconsistent(subprog):
-                    return self.reduce_inconsistent(subprog)
+            # test_prog_inconsistent loads subprog itself
+            if self.test_prog_inconsistent(subprog):
+                return self.reduce_inconsistent(subprog)
         return program
 
     def find_pointless_relations(self):
