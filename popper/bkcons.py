@@ -139,6 +139,11 @@ def max_group_sizes(rows, masks):
         span = 1
         for c in range(arity):
             if mask[c]:
+                if span * sizes[c] >= 2**63:
+                    # The next key might not fit in 64 bits: renumber the keys seen so far
+                    uniq, key = np.unique(key, return_inverse=True)
+                    key = key.reshape(-1).astype(np.int64)
+                    span = len(uniq)
                 key = key * sizes[c] + dense[c]
                 span *= sizes[c]
         # The recall is the size of the largest group of equal keys. bincount counts
