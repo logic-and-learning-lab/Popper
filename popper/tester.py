@@ -309,16 +309,41 @@ class Tester():
 
     # called by the allsat code
     # tries to determine whether literal is implied by body for the negative examples
-    # AC: we do not cache as we can never see body + neg_literal again
+    # results are not cached, as a (body, literal) pair is unlikely to repeat
+    # _body_info is cached, as the same body is tested with different literals
     def is_neg_reducible(self, body, literal):
-        body_str = self.parse_body(body.union(self.neg_literal_set))
-        literal_str = format_literal_janus(literal)
-        q = f'{body_str}, \\+ {literal_str}'
+        # place \+ literal straight after the shortest prefix of the ordered body that binds all its variables
+        first, pre, suf, n = self._body_info(body.union(self.neg_literal_set))
+        pos = max((first.get(v, n - 1) for v in literal.arguments), default=0)
+        q = f'{pre[pos]},\\+ {format_literal_janus(literal)}'
+        if pos < n - 1:
+            q += f',{suf[pos]}'
         return not bool_query(q)
+
+    @lru_cache(50_000)
+    def _body_info(self, body):
+        """Return (first, pre, suf, n) for the ordered body:
+        - first: index of the first literal that binds each variable
+        - pre, suf: literal strings up to and including, and strictly after, each index
+        - n: number of literals
+        """
+        _, lits = order_rule((None, body), self.settings)
+        strs = [format_literal_janus(l) for l in lits]
+        first = {}
+        for i, l in enumerate(lits):
+            for v in l.arguments:
+                first.setdefault(v, i)
+        n = len(strs)
+        pre = tuple(','.join(strs[:i + 1]) for i in range(n))
+        suf = tuple(','.join(strs[i + 1:]) for i in range(n))
+        return first, pre, suf, n
 
     # called by the allsat code
     # checks whether a literal is implied by the body
     def is_literal_redundant(self, body, literal):
+        # sound only because the caller (allsat.py) ensures body binds every variable of literal
+        if (literal.predicate, len(literal.arguments)) in self.settings.universal_relations:
+            return True
         q = f'{self.parse_body(body)}, \\+ {format_literal_janus(literal)}'
         return not bool_query(q)
 

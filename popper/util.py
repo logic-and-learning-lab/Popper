@@ -162,6 +162,7 @@ class Settings:
         self.cached_atom_args = {}
         self.cached_literals = {}
         self.recalls = {}
+        self.universal_relations = set()
         self.head_types = None
         self.body_types = {}
         self.max_rules = 1

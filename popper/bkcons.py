@@ -2,10 +2,11 @@
 # Andrew Cropper, Céline Hocquette: Learning Logic Programs by Discovering Where Not to Search. AAAI 2023: 6289-6296
 # Andrew Cropper, Filipe Gouveia, David M. Cerna: Honey, I shrunk the hypothesis space (through logical preprocessing). CoRR abs/2506.06739 (2025)
 
+import math
 import string
 import clingo
 import numpy as np
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import permutations, combinations
 from . util import generate_binary_strings
 from . import logger
@@ -452,6 +453,174 @@ def deduce_bk_props(settings, atoms):
     # search finds first. Sorting makes the order independent of the loops above.
     return sorted(facts) + sorted(constraints)
 
+def _bk_type_domains_and_universal(settings, atoms):
+    """Return (dom, univ) over BK-only ground atoms for typed body predicates.
+
+    dom maps each type name to the set of integer atom IDs appearing in BK for that type.
+    univ is the sorted list of (pred, arity, type_tuple) whose BK extension equals the
+    full Cartesian product of its argument type domains.
+    """
+    if not settings.body_types or not settings.datalog or settings.non_datalog_flag or not settings.body_preds:
+        return {}, []
+
+    dom = defaultdict(set)
+    for p, a in settings.body_preds:
+        ts = settings.body_types.get(p)
+        if not ts or len(ts) != a:
+            return {}, []
+        rows = atoms[p]
+        if len(rows) > 0:
+            for i, t in enumerate(ts):
+                dom[t].update(rows[:, i].tolist())
+
+    univ = []
+    for p, a in sorted(settings.body_preds):
+        ts = settings.body_types[p]
+        prod = math.prod(len(dom[t]) for t in ts)
+        if prod > 0 and len(atoms[p]) == prod:
+            univ.append((p, a, tuple(ts)))
+    return dom, univ
+
+def find_safe_pointless_universal(settings, base_solver, atoms, dom, univ):
+    """Return the universal body predicates (p, a) that can be dropped before search.
+
+    A predicate is universal when its extension is the full Cartesian product of its
+    argument type domains (over BK + examples). Even though universal predicates never
+    rule out any examples, we cannot drop all of them for two reasons:
+      1. Expressivity (Datalog head-variable binding): in `f(V0, V1) :- r(V0), role(V1)`,
+         dropping `role/1` can leave `V1` with no legal binder, making the rule unlearnable.
+      2. Minimality (rule size): in `h(V0, V1, V2) :- r(V2), u(V0, V1)` (size 2), dropping
+         the binary universal `u/2` forces two unary binders `role(V0), role(V1)` (size 3).
+
+    The argument univ lists the predicates that are universal over the BK only. This
+    function also checks the examples.
+
+    Note on connectivity: dropping a universal predicate `u(X, Y)` can disconnect part of
+    a rule body from the head, which the generator forbids. This loses nothing because a
+    component with no head variable evaluates to a constant (true/false) on all examples.
+
+    Therefore a universal predicate is dropped only when neither expressivity nor minimal
+    size is affected:
+      - C1. None of its argument types appear in head_types (e.g. `index/1`, `bounds/1`).
+      - C2. It has arity >= 2, at most one argument has a head type (so 1 unary binder can
+        replace it at identical size, e.g. `input_drop(agent, mypos)` -> `role(agent)` when
+        head_types = (ex, agent), whereas `u(t, t)` in `h(t, t, s)` is kept), and that
+        head type has a kept unary universal predicate whose domain size is at least its
+        multiplicity in head_types.
+
+    A drop is applied only if the remaining predicates still cover every BK type domain.
+    Therefore deduce_type_cons sees the same domains, and univ stays valid. For instance,
+    this check keeps action_noop/1.
+    Tester.find_pointless_relations() already removes duplicate unary universal predicates.
+    """
+    if (
+        not univ
+        or settings.all_opt
+        or settings.has_directions
+        or settings.non_datalog_flag
+        or settings.recursion_enabled
+        or settings.pi_enabled
+        or not settings.head_types
+    ):
+        return set()
+
+    from janus_swi import query_once
+
+    # Require examples to be loaded in Prolog so we don't miss out-of-BK example constants
+    if not query_once('current_predicate(pos_index/2) ; current_predicate(neg_index/2)')['truth']:
+        return set()
+
+    head_type_counts = Counter(settings.head_types)
+    head_ts = set(head_type_counts)
+
+    # find the head types for which an example has a constant that is not in the BK
+    # a universal predicate contains every BK value of its types, so for each type
+    # we read the BK values from the smallest one
+    univ_types_in_head = {t for _, _, ts in univ for t in ts if t in head_ts}
+    bk_str_dom = defaultdict(set)
+    rep_pred = {}
+    for p, a, ts in sorted(univ, key=lambda u: len(atoms[u[0]])):
+        for t in ts:
+            if t in univ_types_in_head and t not in rep_pred:
+                rep_pred[t] = (p, a, ts)
+
+    for t, (p, a, ts) in rep_pred.items():
+        cols = [i for i, tp in enumerate(ts) if tp == t]
+        for atom in base_solver.symbolic_atoms.by_signature(p, arity=a):
+            args = atom.symbol.arguments
+            for i in cols:
+                bk_str_dom[t].add(str(args[i]))
+
+    out_of_bk_head_types = set()
+    for pos_idx, t in enumerate(settings.head_types):
+        if t not in univ_types_in_head or t in out_of_bk_head_types:
+            continue
+        q = (
+            f'(findall(_X, ('
+            f'(current_predicate(pos_index/2), pos_index(_, _A) ; current_predicate(neg_index/2), neg_index(_, _A)), '
+            f'_A =.. [_|_Args], nth0({pos_idx}, _Args, _X)'
+            f'), _All), sort(_All, _Uniq), maplist(term_string, _Uniq, S))'
+        )
+        ex_vals = set(query_once(q)['S'])
+        if not ex_vals.issubset(bk_str_dom[t]):
+            out_of_bk_head_types.add(t)
+
+    # Filter to predicates still universal over BK + examples
+    univ_all = [
+        (p, a, ts)
+        for p, a, ts in univ
+        if not (set(ts) & out_of_bk_head_types)
+    ]
+    if not univ_all:
+        return set()
+
+    # a unary predicate can bind n distinct variables only if its domain has at least n values
+    c2_unary_ok = {
+        ts[0]
+        for _, a, ts in univ_all
+        if a == 1 and ts[0] in head_ts and len(dom[ts[0]]) >= head_type_counts[ts[0]]
+    }
+
+    cand_drop = set()
+    for p, a, ts in univ_all:
+        hit_head = set(ts) & head_ts
+        if not hit_head:
+            cand_drop.add((p, a))
+        elif a >= 2 and sum(t in head_ts for t in ts) <= 1 and all(t in c2_unary_ok for t in hit_head):
+            cand_drop.add((p, a))
+
+    if not cand_drop:
+        return set()
+
+    rem_dom = defaultdict(set)
+    for p, a in settings.body_preds:
+        if (p, a) in cand_drop:
+            continue
+        ts = settings.body_types[p]
+        rows = atoms[p]
+        if len(rows) > 0:
+            for i, t in enumerate(ts):
+                rem_dom[t].update(rows[:, i].tolist())
+
+    return {
+        (p, a)
+        for p, a in cand_drop
+        if all(rem_dom[t] == dom[t] for t in set(settings.body_types[p]))
+    }
+
+def deduce_universal_relations(settings, univ):
+    """Return {(p, a)} of body predicates universal over the BK type domains.
+
+    Tester.is_literal_redundant uses the result to skip the Prolog query for a universal
+    literal whose arguments the body already binds. The skip is sound because BK atoms bind
+    every variable in the body of a non-recursive, non-PI Datalog rule. So the domains
+    come from the BK only, unlike find_safe_pointless_universal, which also checks the
+    examples.
+    """
+    if settings.recursion_enabled or settings.pi_enabled:
+        return set()
+    return {(p, a) for p, a, _ in univ}
+
 def get_bk_cons(settings, tester):
     """Main function to gather all BK-derived constraints."""
     with open(settings.bk_file) as f:
@@ -478,6 +647,18 @@ def get_bk_cons(settings, tester):
     # Read the body predicates' ground atoms once. The recall, type, and property
     # checks all use them.
     atoms = read_body_atoms(settings, base_solver)
+    dom, univ = _bk_type_domains_and_universal(settings, atoms)
+
+    safe_univ = find_safe_pointless_universal(settings, base_solver, atoms, dom, univ)
+    if safe_univ:
+        for p, a in sorted(safe_univ):
+            logger.info(f'Pointless universal relation: {p}/{a}')
+            settings.pointless.add((p, a))
+            settings.body_preds.discard((p, a))
+        # Domains are preserved by the guard, so remaining universal predicates are unchanged
+        univ = [u for u in univ if (u[0], u[1]) not in safe_univ]
+
+    settings.universal_relations = deduce_universal_relations(settings, univ)
 
     logger.info(f'Loading recalls')
     with stats.duration('recalls'):
