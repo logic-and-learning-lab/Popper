@@ -435,7 +435,19 @@ class Tester():
                 print(f"Error in find_pointless_relations: {Err}")
                 return pointless
 
-        preds = [(p, pa) for p, pa in settings.body_preds if p not in missing]
+        preds = []
+        for p, pa in settings.body_preds:
+            if p in missing:
+                continue
+            try:
+                is_ground_facts = query_once(
+                    f'functor(_H, {p}, {pa}), predicate_property(_H, interpreted), '
+                    f'\\+ (clause(_H, _B), (_B \\== true ; \\+ ground(_H)))'
+                )['truth']
+            except Exception:
+                is_ground_facts = False
+            if is_ground_facts:
+                preds.append((p, pa))
 
         for (p, pa), (q, qa) in combinations(preds, 2):
             if pa != qa:

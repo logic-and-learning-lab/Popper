@@ -58,6 +58,9 @@ class Generator:
         bias_text = re.sub(r'max_vars\(\d*\).','', bias_text)
         bias_text = re.sub(r'max_body\(\d*\).','', bias_text)
         bias_text = re.sub(r'max_clauses\(\d*\).','', bias_text)
+        for p, a in self.settings.pointless:
+            bias_text = re.sub(rf'body_pred\({p},\s*{a}\)\.', '', bias_text)
+            bias_text = re.sub(rf'constant\({p},.*?\).*', '', bias_text, flags=re.MULTILINE)
         encoding.append(bias_text)
         encoding.append(f'max_clauses({settings.max_rules}).')
         encoding.append(f'max_body({settings.max_body}).')
@@ -377,13 +380,10 @@ class Generator:
 
     def make_rule_handle(self, rule):
         cached_handles = self.cached_handles
-        k = hash(rule)
-        if k in cached_handles:
-            return cached_handles[k]
-        head, body = rule
-        body_literals = sorted(body, key = operator.attrgetter('predicate'))
-        handle = ''.join(f'{pred}{"".join(map(str, args))}' for pred, args in [head] + body_literals)
-        cached_handles[k] = handle
+        if rule in cached_handles:
+            return cached_handles[rule]
+        handle = f'r{len(cached_handles)}'
+        cached_handles[rule] = handle
         return handle
 
     def build_specialisation_constraint3(self, prog, size=None):
@@ -495,7 +495,7 @@ class Generator:
             con = []
             con.append((True, 'seen_rule', (handle, 1)))
             con.append((True, 'body_size', (1, len(rec_body))))
-            bases.append(frozenset(con))
+            recs.append(frozenset(con))
         else:
             self.new_seen_rules.update(self.build_seen_rule2(rec, True))
             for variant in self.find_variants3(rec, ruleid=1, max_rule_vars=True):
@@ -564,7 +564,7 @@ class Generator:
             con = []
             con.append((True, 'seen_rule', (handle, 1)))
             con.append((True, 'body_size', (1, len(rec_body))))
-            bases.append(frozenset(con))
+            recs.append(frozenset(con))
         else:
             self.new_seen_rules.update(self.build_seen_rule2(rec, True))
             for variant in self.find_variants3(rec, ruleid=1, max_rule_vars=True):
@@ -585,7 +585,6 @@ class Generator:
             subset = range(len(head.arguments), len(body_vars | set(head.arguments)))
         else:
             subset = range(len(head.arguments), self.settings.max_vars)
-        subset = range(head_arity, self.settings.max_vars)
         for xs in permutations(subset, len(body_vars)):
             xs = head.arguments + xs
             new_body = []
@@ -645,7 +644,8 @@ class Generator:
             # AC: THIS CONDITION FAILS BUT I CANNOT REMEMBER WHY
 
         head, body_ = rule
-        self.seen_handles.update(self.build_seen_rule2(rule, False))
+        if handle not in self.seen_handles:
+            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
 
         for body in self.find_variants3(rule, 0):
             body = list(body)
@@ -663,7 +663,7 @@ class Generator:
         if len(self.settings.body_types) == 0:
             _, body = canonicalise((None, body))
 
-        assignments = self.find_deep_bindings4(body)
+        assignments = list(self.find_deep_bindings4(body))
         for rule_id in range(self.settings.max_rules):
             for assignment in assignments:
                 rule = []

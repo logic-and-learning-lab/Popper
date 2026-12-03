@@ -140,11 +140,13 @@ class CombinerSize:
                 new_hypothesis = state.best_hypothesis | prog
             else:
                 new_hypothesis = prog
+            if self.settings.recursion_enabled and prog_is_recursive(new_hypothesis) and self.tester.test_prog_inconsistent(new_hypothesis):
+                return False
             state.uncovered &= ~pos_covered
             fn = state.uncovered.count(1)
             tp = self.tester.num_pos - fn
             new_hypothesis_size = calc_prog_size(new_hypothesis)
-            conf_matrix = (tp, fn, self.tester.num_neg, 0)            
+            conf_matrix = (tp, fn, self.tester.num_neg, 0)
             update_best_hypothesis(self.settings, self.state, new_hypothesis, new_hypothesis_size, conf_matrix)
 
             if fn == 0:
