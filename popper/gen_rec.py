@@ -65,8 +65,7 @@ class Generator:
         encoding.append(f'max_clauses({settings.max_rules}).')
         encoding.append(f'max_body({settings.max_body}).')
         encoding.append(f'max_vars({settings.max_vars}).')
-        if settings.recursion_enabled:
-            encoding.append('enable_recursion.')
+        assert(settings.recursion_enabled)
 
         # ADD VARS, DIRECTIONS, AND TYPES
         head_arity = len(settings.head_literal.arguments)
@@ -161,16 +160,16 @@ class Generator:
         for k in range(max_arity - 1):
             v0 = f'V{k}'
             v1 = f'V{k+1}'
-            order_cons.append(f'seen_lower(Rule, Vars1, V):- V={v1}-1, Vars1 = ({xs1}), {v0} < V < {v1}, lower(Vars1, Vars2), var_tuple(Vars1), appears(Rule, Vars2), var_member(V, Vars2), not head_var(Rule,V).')
+            order_cons.append(f'seen_lower(Rule, Vars1, V):- V={v1}-1, Vars1 = ({xs1}), {v0} < V < {v1}, lower(Vars1, Vars2), var_tuple(Vars1), appears(Rule, Vars2), var_member(V, Vars2), not is_head_var(V).')
             order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0} < V < {v1}, var(V).')
 
         order_cons.append(f'gap(({xs1}),V):- gap_(({xs1}), _), #max' + '{X :gap_((' + xs1 + '), X)} == V.')
-        order_cons.append(f':- appears(Rule,({xs1})), gap(({xs1}), V), not seen_lower(Rule,({xs1}),V), not head_var(Rule,V).')
+        order_cons.append(f':- appears(Rule,({xs1})), gap(({xs1}), V), not seen_lower(Rule,({xs1}),V), not is_head_var(V).')
 
         return order_cons
 
     def get_prog(self):
-        size = 0
+        size = 2
         while True:
             if size > self.state.max_literals:
                 return
@@ -649,13 +648,11 @@ class Generator:
 
         for body in self.find_variants3(rule, 0):
             body = list(body)
-            body.append((True, 'num_recursive', (head.predicate, 0)))
+            body.append((False, 'clause', (1,)))
             yield frozenset(body)
 
         for ruleid in range(1, self.settings.max_rules):
             for body in self.find_variants3(rule, ruleid):
-                body = list(body)
-                body.append((True, 'num_recursive', (head.predicate, 1)))
                 yield frozenset(body)
 
     def unsat_constraint2(self, body):
