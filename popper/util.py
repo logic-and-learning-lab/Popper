@@ -34,6 +34,7 @@ def parse_args():
     parser.add_argument('--timeout', type=float, default=TIMEOUT, help=f'Overall timeout in seconds (default: {TIMEOUT})')
     parser.add_argument('--max-body', type=int, default=None, help=f'Maximum number of body literals allowed in rule (default: {MAX_BODY})')
     parser.add_argument('--max-vars', type=int, default=None, help=f'Maximum number of variables allowed in rule (default: {MAX_VARS})')
+    parser.add_argument('--recursion', '-r', dest='enable_recursion', default=False, action='store_true', help='Enable recursion (default: False)')
     parser.add_argument('--nuwls', default=False, action='store_true', help='Use nuwls solver (default: False)')
     parser.add_argument('-v', action='count', default=1, dest='verbosity', help='Increase verbosity (-v, -vv, or -vvv)')
     parser.add_argument('-j', dest='joiner', default=False, action='store_true', help=argparse.SUPPRESS)
@@ -129,7 +130,7 @@ class Settings:
         settings = Settings(**conf)
         return settings
 
-    def __init__(self, timeout=TIMEOUT, max_body=MAX_BODY, max_vars=MAX_VARS, ex_file=None, bk_file=None, bias_file=None, noisy=False, nuwls=None, anytime_timeout=ANYTIME_TIMEOUT, verbosity=1, joiner=False, all_opt=False, max_body_override=False, max_vars_override=False, **kwargs):
+    def __init__(self, timeout=TIMEOUT, max_body=MAX_BODY, max_vars=MAX_VARS, ex_file=None, bk_file=None, bias_file=None, noisy=False, nuwls=None, anytime_timeout=ANYTIME_TIMEOUT, verbosity=1, joiner=False, all_opt=False, max_body_override=False, max_vars_override=False, enable_recursion=False, **kwargs):
 
         self.all_opt = all_opt
         self.joiner = joiner
@@ -152,7 +153,7 @@ class Settings:
         self.has_directions = False
         self.non_datalog_flag = False
         self.pi_enabled = False
-        self.recursion_enabled = False
+        self.recursion_enabled = enable_recursion
         self.datalog = True
         self.directions = defaultdict(dict)
         self.head_literal = None
