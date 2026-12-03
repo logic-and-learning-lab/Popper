@@ -121,7 +121,7 @@ class Generator:
         #external size_in_literals(n).
         :-
             size_in_literals(n),
-            #sum{K+1,Clause : body_size(Clause,K)} != n.
+            not size(n).
         """
         solver.add('number_of_literals', ['n'], NUM_OF_LITERALS)
 

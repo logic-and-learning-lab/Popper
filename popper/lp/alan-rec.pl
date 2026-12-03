@@ -551,14 +551,6 @@ inv_lower(P,Q):-
     I < J,
     index(P,I),
     index(Q,J).
-lower(P,Q):-
-    head_pred(P,_),
-    invented(Q,_).
-lower(P,Q):-
-    inv_lower(P,Q).
-lower(P,Q):-
-    lower(P,R),
-    lower(R,Q).
 
 %% NO RECURSIVE INVENTED CLAUSE UNLESS RECURSION IS ENABLED
 :-
