@@ -32,6 +32,8 @@ class Generator:
         self.state = state
         self.settings = settings
         self.seen_handles = set()
+        self.seen_once = set()
+        self.queued_handles = set()
         self.assigned = {}
         self.seen_symbols = {}
         self.cached_clingo_atoms = {}
@@ -411,6 +413,15 @@ class Generator:
         cached_handles[rule] = handle
         return handle
 
+    def _maybe_queue_seen_rule(self, handle, rule, is_rec):
+        if handle in self.seen_handles or handle in self.queued_handles:
+            return
+        if handle in self.seen_once:
+            self.queued_handles.add(handle)
+            self.new_seen_rules.update(self.build_seen_rule2(rule, is_rec))
+        else:
+            self.seen_once.add(handle)
+
     def build_specialisation_constraint3(self, prog, size=None):
 
         if len(prog) == 1:
@@ -425,8 +436,6 @@ class Generator:
                     con.append((True, 'program_size_at_least', (size,)))
                 yield frozenset(con)
                 return
-
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
 
             for variant in self.find_variants3(rule):
                 con = []
@@ -444,7 +453,7 @@ class Generator:
         if handle in self.seen_handles:
             bases.append(frozenset([(True, 'seen_rule', (handle, 0))]))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(base, False))
+            self._maybe_queue_seen_rule(handle, base, False)
             for body in self.find_variants3(base, ruleid=0):
                 body = list(body)
                 bases.append(frozenset(body))
@@ -455,7 +464,7 @@ class Generator:
         if handle in self.seen_handles:
             recs.append(frozenset([(True, 'seen_rule', (handle, 1))]))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(rec, True))
+            self._maybe_queue_seen_rule(handle, rec, True)
             for body in self.find_variants3(rec, ruleid=1):
                 body = list(body)
                 recs.append(frozenset(body))
@@ -484,7 +493,6 @@ class Generator:
                 yield frozenset(con)
                 return
 
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
             for variant in self.find_variants3(rule, max_rule_vars=True):
                 con = []
                 con.extend(variant)
@@ -676,8 +684,6 @@ class Generator:
             # AC: THIS CONDITION FAILS BUT I CANNOT REMEMBER WHY
 
         head, body_ = rule
-        if handle not in self.seen_handles:
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
 
         for body in self.find_variants3(rule, 0):
             body = list(body)
