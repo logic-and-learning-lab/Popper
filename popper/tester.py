@@ -377,6 +377,7 @@ class Tester():
                         pos_covered = self._intern_pool.lookup(idx)
                     if need_neg:
                         neg_indices = query_once('neg_covered(S2)')['S2']
+                        self.compact_prog_inconsistent[prog_hash] = int(bool(neg_indices))
                         neg_covered = frozen_bits_from_indices(self.num_neg, neg_indices) if neg_indices else self.empty_neg_covered
                     else:
                         neg_covered = self.empty_neg_covered
