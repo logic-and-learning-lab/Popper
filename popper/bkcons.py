@@ -328,6 +328,9 @@ def deduce_non_singletons(settings, solver):
     arity = {p: a for p, a in settings.body_preds}
     # emitted[p]: the singleton variable sets of the constraints already added for p
     emitted, cons = defaultdict(set), []
+    rec = settings.recursion_enabled and settings.max_rules == 2 and not settings.pi_enabled
+    clause = 'C' if rec else '_'
+    guard = 'C,' if rec else ''
     for n in range(max_size, 0, -1):
         signature = f'total{n}' if n > 1 else 'total'
         for atom in solver.symbolic_atoms.by_signature(signature, arity=n + 1):
@@ -338,8 +341,8 @@ def deduce_non_singletons(settings, solver):
             if not singleton_vars or any(x <= singleton_vars for x in emitted[p]):
                 continue
             # The conditions are listed in variable order so the constraint text is the same in every run
-            conditions = ','.join(f'singleton({v})' for v in args if v in singleton_vars)
-            cons.append(f':- body_literal(_, {p}, {arity[p]}, {format_args(args)}), {conditions}.')
+            conditions = ','.join(f'singleton({guard}{v})' for v in args if v in singleton_vars)
+            cons.append(f':- body_literal({clause}, {p}, {arity[p]}, {format_args(args)}), {conditions}.')
             emitted[p].add(singleton_vars)
     # Sorted so the order does not depend on the iteration order of settings.body_preds
     return sorted(cons)

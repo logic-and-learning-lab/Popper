@@ -47,6 +47,7 @@ def popper(settings):
     # nasty as state needs tester and tester needs state
     state.uncovered = ones(tester.num_pos)
     bkcons = get_bk_cons(settings, tester)
+    tester.enable_tabling()
     unsatcore_finder = UnsatCoreFinder(settings, tester)
     allsatcore_finder = AllSatCoreFinder(settings, tester)
     subsumer = SubsumeChecker(settings, tester, state)
