@@ -130,34 +130,64 @@ class Tester():
         self.compact_prog_inconsistent = CompactHashTable(np.uint8, compact_cache_capacity)
         self._intern_pool = IndexedInternPool()
 
+    def _store_pos_covered(self, prog_hash, pos_indices):
+        if not pos_indices:
+            idx = self._intern_pool.intern(self.empty_pos_covered)
+            self.compact_pos_covered[prog_hash] = idx
+            return self.empty_pos_covered
+        pos_covered = frozen_bits_from_indices(self.num_pos, pos_indices)
+        idx = self._intern_pool.intern(pos_covered)
+        self.compact_pos_covered[prog_hash] = idx
+        return self._intern_pool.lookup(idx)
+
     # main entry point for calling prolog without noise and we call this method for every program
     def test_prog(self, prog, prog_size=None, subsumer=None):
         inconsistent = False
         subsumed = None
 
-        pos_covered = self._test_prog_pos(prog)
-        tp = pos_covered.count(1)
-        need_neg_test = self.num_neg > 0 and (
-            len(prog) > 1
-            or (tp >= self.state.min_pos_coverage if not (self.settings.recursion_enabled or self.settings.pi_enabled) else pos_covered.any())
-        )
-        if need_neg_test:
-            # Skip negative test if already subsumed by clean rule(s) (never skip when tp == num_pos)
-            if (
-                subsumer is not None
-                and len(prog) == 1
-                and tp < self.num_pos
-                and self.state.success_sets
-                and not self.settings.recursion_enabled
-                and not self.settings.pi_enabled
-                and not self.settings.joiner
-            ):
-                subsumed = (
-                    subsumer.check_subsumed(pos_covered, prog_size)
-                    or subsumer.check_subsumed_by_two(pos_covered, prog_size)
-                )
-            if not subsumed:
-                inconsistent = self.test_prog_inconsistent(prog)
+        if len(prog) > 1:
+            prog_hash = canonicalise_prog_hash(prog, self.settings.max_vars)
+            idx = self.compact_pos_covered.get(prog_hash, -1)
+            inc_cached = self.compact_prog_inconsistent.get(prog_hash) if self.num_neg > 0 else 0
+            need_pos = idx < 0
+            need_neg = self.num_neg > 0 and inc_cached is None
+            if need_pos or need_neg:
+                with self.using(prog):
+                    if need_pos:
+                        pos_covered = self._store_pos_covered(prog_hash, query_once('pos_covered(S)')['S'])
+                    else:
+                        pos_covered = self._intern_pool.lookup(idx)
+                    if need_neg:
+                        inconsistent = bool_query("inconsistent")
+                        self.compact_prog_inconsistent[prog_hash] = int(inconsistent)
+                    else:
+                        inconsistent = bool(inc_cached)
+            else:
+                pos_covered = self._intern_pool.lookup(idx)
+                inconsistent = bool(inc_cached)
+            tp = pos_covered.count(1)
+        else:
+            pos_covered = self._test_prog_pos(prog)
+            tp = pos_covered.count(1)
+            need_neg_test = self.num_neg > 0 and (
+                tp >= self.state.min_pos_coverage if not (self.settings.recursion_enabled or self.settings.pi_enabled) else pos_covered.any()
+            )
+            if need_neg_test:
+                # Skip negative test if already subsumed by clean rule(s) (never skip when tp == num_pos)
+                if (
+                    subsumer is not None
+                    and tp < self.num_pos
+                    and self.state.success_sets
+                    and not self.settings.recursion_enabled
+                    and not self.settings.pi_enabled
+                    and not self.settings.joiner
+                ):
+                    subsumed = (
+                        subsumer.check_subsumed(pos_covered, prog_size)
+                        or subsumer.check_subsumed_by_two(pos_covered, prog_size)
+                    )
+                if not subsumed:
+                    inconsistent = self.test_prog_inconsistent(prog)
         fn = self.num_pos - tp
 
         return TestResult(
@@ -334,6 +364,26 @@ class Tester():
     # ONLY CALLED BY THE COMBINER WHEN THERE IS MORE THAN ONE RULE
     # also called internally by test_prog_noisy
     def test_prog_all(self, prog):
+        if len(prog) > 1:
+            prog_hash = canonicalise_prog_hash(prog, self.settings.max_vars)
+            idx = self.compact_pos_covered.get(prog_hash, -1)
+            need_pos = idx < 0
+            need_neg = self.num_neg > 0
+            if need_pos or need_neg:
+                with self.using(prog):
+                    if need_pos:
+                        pos_covered = self._store_pos_covered(prog_hash, query_once('pos_covered(S)')['S'])
+                    else:
+                        pos_covered = self._intern_pool.lookup(idx)
+                    if need_neg:
+                        neg_indices = query_once('neg_covered(S2)')['S2']
+                        neg_covered = frozen_bits_from_indices(self.num_neg, neg_indices) if neg_indices else self.empty_neg_covered
+                    else:
+                        neg_covered = self.empty_neg_covered
+            else:
+                pos_covered = self._intern_pool.lookup(idx)
+                neg_covered = self.empty_neg_covered
+            return pos_covered, neg_covered
         pos_covered = self._test_prog_pos(prog)
         neg_covered = self.test_prog_neg(prog)
         return pos_covered, neg_covered
@@ -353,15 +403,7 @@ class Tester():
             with self.using(prog):
                 pos_covered = query_once('pos_covered(S)')['S']
 
-        if not pos_covered:
-            idx = self._intern_pool.intern(self.empty_pos_covered)
-            self.compact_pos_covered[prog_hash] = idx
-            return self.empty_pos_covered
-
-        pos_covered = frozen_bits_from_indices(self.num_pos, pos_covered)
-        idx = self._intern_pool.intern(pos_covered)
-        self.compact_pos_covered[prog_hash] = idx
-        return self._intern_pool.lookup(idx)
+        return self._store_pos_covered(prog_hash, pos_covered)
 
     # ONLY CALLED BY JOINER AND THIS CLASS
     def test_prog_neg(self, prog):
