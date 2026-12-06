@@ -402,6 +402,22 @@ def symmetry_ban(settings, p, key):
     i = next(k for k in range(len(g)) if g[k] != k)
     return (i, g[i])
 
+def swap_order(key):
+    """Return (X, Y) such that adding X < Y keeps one copy of the constraint for key, or None
+
+    If ys is xs permuted by an involution g, swapping the two literals of p(xs), p(ys) gives
+    the same constraint, so gringo grounds every pair twice. Of p(t) and p(g(t)), exactly one
+    has t_i < t_g(i) at the first position i that g moves, so we keep only that copy
+    """
+    left, right = key.split('_')[-2:]
+    if left == right or sorted(left) != sorted(right):
+        return None
+    g = [left.index(c) for c in right]
+    if any(g[g[k]] != k for k in range(len(g))):
+        return None
+    i = next(k for k in range(len(g)) if g[k] != k)
+    return (left[i].upper(), left[g[i]].upper())
+
 def deduce_bk_props(settings, atoms):
     """Find the properties between pairs of body predicates P and Q that hold in the BK.
 
@@ -479,7 +495,11 @@ def deduce_bk_props(settings, atoms):
                 continue
         if (key, p, q) in redundant:
             continue
-        constraints.append(f':- {cons[key].format(p=p, q=q)}')
+        con = cons[key].format(p=p, q=q)
+        order = swap_order(key) if p == q else None
+        if order:
+            con = f'{con[:-1]}, {order[0]} < {order[1]}.'
+        constraints.append(f':- {con}')
     # The constraint order can change which of several equally good programs the
     # search finds first. Sorting makes the order independent of the loops above.
     return sorted(bans) + sorted(constraints)
