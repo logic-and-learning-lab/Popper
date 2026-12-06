@@ -243,26 +243,17 @@ safe_bvar(Rule,Var):-
 
 %% VAR SAFE IF A OUTPUT VAR
 safe_bvar(Rule,Var):-
-    direction_(_,_,_),
-    body_literal(Rule,P,_,Vars),
-    num_in_args(P,0),
-    var_member(Var,Vars).
-
-safe_bvar(Rule,Var):-
-    direction_(_,_,_),
-    not deffo_safe(Rule, Var),
+    not deffo_safe(Var),
     body_literal(Rule, P, _, Vars),
     var_pos(Var, Vars, PosOut),
     direction_(P, PosOut, out),
-    num_in_args(P, K),
-    K>0,
     safe_bvar(Rule,Var2) : var_pos(Var2,Vars,Pos), direction_(P,Pos,in).
 
-deffo_safe(Rule, Var):-
-    head_literal(Rule,P,_,Vars),
+deffo_safe(Var):-
+    head_pred(P,A),
+    head_vars(A,Vars),
     var_pos(Var,Vars,Pos),
-    direction_(P,Pos,in),
-    Rule = 0.
+    direction_(P,Pos,in).
 %% %% VAR SAFE IF ALL INPUT VARS ARE SAFE
 %% safe_bvar(Rule,Var):-
 %%     body_literal(Rule,P,_,Vars),

@@ -159,11 +159,11 @@ var_type(C, Var, Type):-
     not head_var(_,Var),
     #count{Type : var_type(C,Var,Type)} > 1.
 
-deffo_safe(Rule, Var):-
-    head_literal(Rule,P,_,Vars),
+deffo_safe(Var):-
+    head_pred(P,A),
+    head_vars(A,Vars),
     var_pos(Var,Vars,Pos),
-    direction_(P,Pos,in),
-    Rule = 0.
+    direction_(P,Pos,in).
 
 %% VAR SAFE IF HEAD INPUT VAR
 safe_bvar(Rule,Var):-
@@ -171,21 +171,12 @@ safe_bvar(Rule,Var):-
     var_pos(Var,Vars,Pos),
     direction_(P,Pos,in).
 
-%% VAR SAFE IF A OUTPUT VAR
-safe_bvar(Rule,Var):-
-    direction_(_,_,_),
-    not deffo_safe(Rule, Var),
-    body_literal(Rule,P,_,Vars),
-    #count{Pos : direction_(P,Pos,in)} == 0,
-    var_member(Var,Vars).
-
 %% an output var is safe if all input vars are safe
 safe_bvar(Rule,Var):-
-    not deffo_safe(Rule, Var),
+    not deffo_safe(Var),
     body_literal(Rule, P, _, Vars),
     var_pos(Var, Vars, PosOut),
     direction_(P, PosOut, out),
-    #count{Pos : direction_(P,Pos,in)} > 0,
     safe_bvar(Rule,Var2) : var_pos(Var2,Vars,Pos), direction_(P,Pos,in).
 
 :-
