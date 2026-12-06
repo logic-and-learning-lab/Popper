@@ -45,7 +45,6 @@ type_mismatch(P,Vars):-
     body_pred(P,A),
     vars(A,Vars),
     var_pos(Var,Vars,Pos),
-    type(P,Types),
     pred_arg_type(P,Pos,T1),
     fixed_var_type(Var,T2),
     T1 != T2.
@@ -116,28 +115,6 @@ var_member(Var,Vars):-
     head_var(Rule,Var),
     not body_var(Rule,Var).
 
-%% if non_datalog is true, all vars are valid
-%% constraints used by bk cons
-valid_var(Rule,Var):-
-    non_datalog,
-    Rule=0..MaxRules-1,
-    max_clauses(MaxRules),
-    var(Var).
-
-%% if datalog, a body only variable is valid
-valid_var(Rule,Var):-
-    not non_datalog,
-    Rule=0..MaxRules-1,
-    max_clauses(MaxRules),
-    var(Var),
-    not head_var(Rule, Var).
-
-%% if datalog, a head var must also appear in the body
-valid_var(Rule,Var):-
-    not non_datalog,
-    head_var(Rule,Var),
-    body_var(Rule,Var).
-
 %% MUST BE CONNECTED
 head_connected(C,Var):-
     head_var(C,Var).
@@ -158,9 +135,7 @@ head_connected(C,Var1):-
 fixed_var_type(Var, Type):-
     head_literal(_, P, _A, Vars),
     var_pos(Var, Vars, Pos),
-    type(P, Types),
-    %% head_vars(A, Vars),
-    type_pos(Types, Pos, Type).
+    pred_arg_type(P, Pos, Type).
 
 pred_arg_type(P, Pos, Type):-
     type(P, Types),
@@ -169,19 +144,19 @@ pred_arg_type(P, Pos, Type):-
 var_type(C, Var, Type):-
     body_literal(C,P,_,Vars),
     var_pos(Var,Vars,Pos),
-    type(P,Types),
-    type_pos(Types, Pos, Type).
+    pred_arg_type(P, Pos, Type).
 
 var_type(C, Var, Type):-
     head_literal(C,P,_,Vars),
     var_pos(Var,Vars,Pos),
-    type(P,Types),
-    type_pos(Types, Pos, Type).
+    pred_arg_type(P, Pos, Type).
 %% A variable has at most one type. Two types imply the variable occurs in the clause,
 %% so the guard uses the facts clause/1 and var/1 rather than clause_var/2
+%% head vars have fixed types, and type_mismatch already stops a body literal giving one another type
 :-
     clause(C),
     var(Var),
+    not head_var(_,Var),
     #count{Type : var_type(C,Var,Type)} > 1.
 
 deffo_safe(Rule, Var):-
@@ -204,11 +179,12 @@ safe_bvar(Rule,Var):-
     #count{Pos : direction_(P,Pos,in)} == 0,
     var_member(Var,Vars).
 
-%% VAR SAFE IF ALL INPUT VARS ARE SAFE
+%% an output var is safe if all input vars are safe
 safe_bvar(Rule,Var):-
     not deffo_safe(Rule, Var),
     body_literal(Rule, P, _, Vars),
-    var_member(Var, Vars),
+    var_pos(Var, Vars, PosOut),
+    direction_(P, PosOut, out),
     #count{Pos : direction_(P,Pos,in)} > 0,
     safe_bvar(Rule,Var2) : var_pos(Var2,Vars,Pos), direction_(P,Pos,in).
 

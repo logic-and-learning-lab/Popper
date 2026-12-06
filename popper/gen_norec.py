@@ -146,10 +146,12 @@ class Generator:
         for k in range(max_arity - 1):
             v0 = f'V{k}'
             v1 = f'V{k+1}'
-            order_cons.append(f'seen_lower(Vars1, V):- V={v1}-1, Vars1 = ({xs1}), {v0} < V < {v1}, lower(Vars1, Vars2), var_tuple(Vars1), appears(Vars2), var_member(V, Vars2), not head_var(_,V).')
-            order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0} < V < {v1}, var(V).')
+            # variable ids are contiguous, so some id lies strictly between v0 and v1 iff v0+1 < v1
+            order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0}+1 < {v1}.')
 
         order_cons.append(f'gap(({xs1}),V):- gap_(({xs1}), _), #max' + '{X :gap_((' + xs1 + '), X)} == V.')
+        # the constraint below only reads seen_lower at the largest gap
+        order_cons.append('seen_lower(Vars1,V):- gap(Vars1,V), lower(Vars1,Vars2), appears(Vars2), var_member(V,Vars2), not head_var(_,V).')
         order_cons.append(f':- appears(({xs1})), gap(({xs1}), V), not seen_lower(({xs1}),V), not head_var(_,V).')
 
         return order_cons

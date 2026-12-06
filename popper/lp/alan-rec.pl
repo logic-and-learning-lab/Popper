@@ -4,7 +4,6 @@
 
 #defined direction_/3.
 #defined type/2.
-#defined lower/2.
 
 #defined non_datalog/0.
 #defined unique_type/1.
@@ -168,29 +167,6 @@ var_member(Var,Vars):-
     head_var(Rule,Var),
     not body_var(Rule,Var).
 
-%% constraints used by bk cons
-valid_var(Rule,Var):-
-    obeys_datalog_check(Rule,Var).
-
-%% if non_datalog is true, all vars are valid
-obeys_datalog_check(Rule, Var):-
-    non_datalog,
-    Rule=0..MaxRules-1,
-    max_clauses(MaxRules),
-    var(Var).
-
-%% if non_datalog is false, a body only variable is valid
-obeys_datalog_check(Rule,Var):-
-    not non_datalog,
-    clause_var(Rule,Var),
-    not is_head_var(Var).
-
-%% if non_datalog is false, a head var must also appear in the body
-obeys_datalog_check(Rule,Var):-
-    not non_datalog,
-    head_var(Rule,Var),
-    body_var(Rule,Var).
-
 %% MUST BE CONNECTED
 head_connected(C,Var):-
     head_var(C,Var).
@@ -215,8 +191,7 @@ head_connected(C,Var1):-
 fixed_var_type(Var,Type):-
     head_literal(_,P,_A,Vars),
     var_pos(Var,Vars,Pos),
-    type(P,Types),
-    type_pos(Types,Pos,Type).
+    pred_arg_type(P,Pos,Type).
 
 pred_arg_type(P,Pos,Type):-
     type(P,Types),
@@ -225,14 +200,12 @@ pred_arg_type(P,Pos,Type):-
 var_type(C,Var,Type):-
     body_literal(C,P,_,Vars),
     var_pos(Var,Vars,Pos),
-    type(P,Types),
-    type_pos(Types,Pos,Type).
+    pred_arg_type(P,Pos,Type).
 
 var_type(C,Var,Type):-
     head_literal(C,P,_,Vars),
     var_pos(Var,Vars,Pos),
-    type(P,Types),
-    type_pos(Types,Pos,Type).
+    pred_arg_type(P,Pos,Type).
 :-
     clause(C),
     var(Var),
