@@ -84,16 +84,21 @@ class Generator:
     def _build_symmetry_breaking_constraints(self):
         encoding = []
         head_arity = len(self.settings.head_literal.arguments)
-        encoding.append(f'head_vars({head_arity}, {tuple(range(head_arity))}).')
-        arities = set(a for p, a in self.settings.body_preds)
-        arities.add(head_arity)
-        for arity in arities:
+        head_tup = tuple(range(head_arity))
+        encoding.append(f'head_vars({head_arity}, {head_tup}).')
+        body_arities = {a for _, a in self.settings.body_preds}
+        for arity in body_arities:
             for xs in permutations(range(self.settings.max_vars), arity):
                 encoding.append(f'vars({arity}, {tuple(xs)}).')
-                encoding.append(f'ordered_vars({tuple(xs)},{tuple(sorted(xs))}).')
-        encoding.extend(var_pos_rules(arities))
+                if arity >= 2:
+                    encoding.append(f'ordered_vars({tuple(xs)},{tuple(sorted(xs))}).')
+        encoding.extend(var_pos_rules(body_arities))
+        if head_arity not in body_arities:
+            for i in range(head_arity):
+                encoding.append(f'var_pos({i}, {head_tup}, {i}).')
 
-        encoding.extend(self._build_ordering_constraints(arities))
+        if body_arities:
+            encoding.extend(self._build_ordering_constraints(body_arities))
 
         if self.settings.head_types:
             type_encoding = set()
