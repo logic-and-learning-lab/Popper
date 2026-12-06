@@ -381,6 +381,22 @@ def redundant_exclusions(found):
                 kept.append(s)
     return redundant
 
+def symmetry_ban(settings, p, key):
+    """Return (i, j) such that literals of p with V_i > V_j are redundant, or None
+
+    key says p is invariant under the argument permutation g. We keep the
+    lexicographically smallest literal in each orbit, so we ban V_i > V_g(i) where i
+    is the first position g moves. We skip g if it swaps an input and an output
+    """
+    _, ys = key.split('_')
+    g = tuple(ord(c) - ord('a') for c in ys)
+    if settings.has_directions:
+        dirs = settings.directions[p]
+        if any(dirs[k] != dirs[g[k]] for k in range(len(g))):
+            return None
+    i = next(k for k in range(len(g)) if g[k] != k)
+    return (i, g[i])
+
 def deduce_bk_props(settings, atoms):
     """Find the properties between pairs of body predicates P and Q that hold in the BK.
 
@@ -447,18 +463,20 @@ def deduce_bk_props(settings, atoms):
                     found.append((f'{left}_{right}', p, q, None))
 
     redundant = redundant_exclusions(found)
-    facts, constraints = [], []
+    bans, constraints = set(), []
     for key, p, q, _ in found:
         logger.debug(f'BKCON prop({key},({p},{q})).')
-        # The built-in symmetry rules read prop(Key,(P,P))
-        if p == q:
-            facts.append(f'{clingo.Function("prop", [clingo.Function(key), clingo.Tuple_([symbol[p], symbol[q]])])}.')
+        # a symmetry of p becomes a ban
+        if p == q and not key.startswith('not_'):
+            ban = symmetry_ban(settings, p, key)
+            if ban:
+                bans.add(f'sym_ban({symbol[p]},{ban[0]},{ban[1]}).')
         if (key, p, q) in redundant:
             continue
         constraints.append(f':- {cons[key].format(p=p, q=q)}')
     # The constraint order can change which of several equally good programs the
     # search finds first. Sorting makes the order independent of the loops above.
-    return sorted(facts) + sorted(constraints)
+    return sorted(bans) + sorted(constraints)
 
 def find_type_unreachable_relations(settings):
     """Body predicates whose types cannot connect to the head's types, so no rule can use them.
