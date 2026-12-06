@@ -84,8 +84,8 @@ def prop_constraints(patterns):
             continue
 
         # IMPLIES: P(xs) => Q(ys). Q(ys) is redundant in a rule that contains P(xs).
-        checker = ','.join(f'valid_var(Rule,{v})' for v in ys_set)
-        cons[f'{left}_{right}'] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})), {checker}.'
+        # no valid_var guard: every variable of ys occurs in P(xs), so it is a body variable
+        cons[f'{left}_{right}'] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})).'
     return cons
 
 def read_body_atoms(settings, solver):
@@ -178,7 +178,8 @@ def deduce_recalls(settings, atoms):
     # Only bounds <= 4 become constraints. A bound on fixed positions S' is implied by an
     # emitted bound on a strict subset S with recall(S) <= recall(S'): literals agreeing on S'
     # also agree on S, so the S' group is inside the S group and can never be larger
-    emitted = {k: r for k, r in all_recalls.items() if r <= 4}
+    # A bound >= max_body is vacuous, as a rule has at most max_body body literals
+    emitted = {k: r for k, r in all_recalls.items() if r <= 4 and r < settings.max_body}
 
     def implied(pred, key, recall):
         fixed = {i for i, bit in enumerate(key) if bit}
@@ -237,7 +238,8 @@ def deduce_type_cons(settings, atoms):
     cons = []
     for arg_type, objects in type_objects.items():
         n = len(objects)
-        if n <= settings.max_vars:
+        # a cap of max_vars is vacuous, as a rule has at most max_vars variables
+        if n < settings.max_vars:
             logger.debug(f'max_vars {arg_type} {n}')
             cons.append(f":- clause(C), #count{{V : var_type(C, V, {arg_type})}} > {n}.")
     return cons
@@ -316,6 +318,9 @@ def deduce_non_singletons(settings, solver):
         args = [f'V{i}' for i in range(a)]
         arg_str = ','.join(args)
         for size in range(1, max_size + 1):
+            # totalN only reads holdsN when the arity is above N, but holds also gives the domains
+            if size > 1 and size >= a:
+                break
             pred_name = f"holds{size}" if size > 1 else "holds"
             for indices in combinations(range(a), size):
                 idx_str = ','.join(map(str, indices))
@@ -466,11 +471,12 @@ def deduce_bk_props(settings, atoms):
     bans, constraints = set(), []
     for key, p, q, _ in found:
         logger.debug(f'BKCON prop({key},({p},{q})).')
-        # a symmetry of p becomes a ban
+        # a symmetry of p becomes a ban, which makes the pair constraint redundant
         if p == q and not key.startswith('not_'):
             ban = symmetry_ban(settings, p, key)
             if ban:
                 bans.add(f'sym_ban({symbol[p]},{ban[0]},{ban[1]}).')
+                continue
         if (key, p, q) in redundant:
             continue
         constraints.append(f':- {cons[key].format(p=p, q=q)}')
