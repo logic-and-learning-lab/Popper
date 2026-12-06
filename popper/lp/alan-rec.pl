@@ -62,8 +62,9 @@ bad_body(P,A,Vars):-
     not good_vars(A,Vars).
 good_vars(A,Vars1):-
     head_vars(A,Vars2),
-    var_member(V,Vars1),
-    not var_member(V,Vars2).
+    vars(A,Vars1),
+    var_pos(V,Vars1,_),
+    not var_pos(V,Vars2,_).
 bad_body(P,A,Vars2):-
     num_in_args(P,1),
     head_pred(P,A),
