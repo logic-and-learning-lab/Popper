@@ -40,7 +40,9 @@ class Generator:
         self.pruned_sizes = set()
 
         encoding = self._build_encoding(bkcons or [])
-        solver = clingo.Control(['--heuristic=Domain', '-Wnone'])
+        # frumpy keeps --trans-ext=no, whereas tweety's dynamic setting
+        # bloats 1 { body_literal(...) } M (over 10x clasp vars on connect4team)
+        solver = clingo.Control(['--configuration=frumpy', '--heuristic=Domain', '-Wnone'])
         solver.configuration.solve.models = 0
         solver.add('base', [], encoding)
         solver.ground([('base', [])])
@@ -68,15 +70,8 @@ class Generator:
 
         encoding.extend(self._build_symmetry_breaking_constraints())
 
-        if self.settings.noisy:
-            NOISY_ENCODING = """
-            program_bounds(0..K):- max_size(K).
-            program_size_at_least(M):- size(N), program_bounds(M), M <= N.
-            """
-            encoding.append(NOISY_ENCODING)
-
         encoding.extend(bkcons)
-        DEFAULT_HEURISTIC = "#heuristic size(N). [1000-N,true]"
+        DEFAULT_HEURISTIC = "#heuristic at_most(N). [1000-N,true]"
         encoding.append(DEFAULT_HEURISTIC)
 
         return '\n'.join(encoding)
@@ -165,9 +160,7 @@ class Generator:
         self.symbol_to_literal = {}
         cache_signatures = (
             ('body_literal', 4),
-            ('body_size', 2),
-            ('size', 1),
-            ('program_size_at_least', 1),
+            ('at_most', 1),
         )
         for name, arity in cache_signatures:
             for sym_atom in self.solver.symbolic_atoms.by_signature(name, arity):
@@ -199,9 +192,9 @@ class Generator:
         if size in self.pruned_sizes:
             return
         self.pruned_sizes.add(size)
-        atom = self.cached_clingo_atoms.get((True, "size", (size,)))
+        atom = self.cached_clingo_atoms.get((True, 'at_most', (size - 2,)))
         if atom:
-            self.model.context.add_nogood([atom])
+            self.model.context.add_nogood([-atom])
 
     def constrain(self, cons):
         add_nogood = self.model.context.add_nogood
@@ -238,16 +231,17 @@ class Generator:
         if not size:
             yield from self.find_variants(rule)
             return
-        size_literal = self.cached_clingo_atoms[(True, 'program_size_at_least', (size,))]
+        size_literal = -self.cached_clingo_atoms[(True, 'at_most', (size - 2,))]
         for body in self.find_variants(rule):
             yield body + [size_literal]
 
     def build_generalisation_constraint(self, prog, size=None):
         rule = next(iter(prog))
         for body in self.find_variants(rule, max_rule_vars=True):
-            body.append(self.cached_clingo_atoms[(True, 'body_size', (0, len(body)))])
+            if len(body) < self.settings.max_body:
+                body.append(self.cached_clingo_atoms[(True, 'at_most', (len(body),))])
             if size:
-                body.append(self.cached_clingo_atoms[(True, 'program_size_at_least', (size,))])
+                body.append(-self.cached_clingo_atoms[(True, 'at_most', (size - 2,))])
             yield body
 
     def find_variants(self, rule, max_rule_vars=False):

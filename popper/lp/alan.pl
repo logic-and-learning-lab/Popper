@@ -15,32 +15,26 @@ used_at_most_once(V):-
     not head_var(_, V),
     #count{P, Vars : body_literal(_, P, _, Vars), var_member(V, Vars)} < 2.
 
-%% max_size(K):-
-%%     custom_max_size(K).
-max_size(K):-
+at_most(N) :-
     max_body(M),
-    max_clauses(N),
-    K = (M+1)*N.
-size(N):-
-    max_size(MaxSize),
-    N = 2..MaxSize,
-    #sum{K+1,Rule : body_size(Rule,K)} == N.
+    N = 1..M-1,
+    #count{P,Vars : body_literal(0,P,_,Vars)} <= N.
 
-%% THIS DOES NOT WORK!!!???
-%% size(N+1):-
-%%     body_size(0,N).
-:- not size(_).
+:- max_body(M),
+    N = 1..M-2,
+    at_most(N),
+    not at_most(N+1).
 
 %% ********** BASE CASE (RULE 0) **********
 head_literal(0,P,A,Vars):-
     head_pred(P,A),
     head_vars(A,Vars).
 
-{body_literal(0,P,A,Vars)}:-
+1 { body_literal(0,P,A,Vars) :
     body_pred(P,A),
     vars(A,Vars),
     not bad_body(P,Vars),
-    not type_mismatch(P,Vars).
+    not type_mismatch(P,Vars) } M :- max_body(M).
 
 type_mismatch(P,Vars):-
     body_pred(P,A),
@@ -65,28 +59,19 @@ type_mismatch(P,Vars):-
 clause(C):-
     head_literal(C,_,_,_).
 
-%% NUM BODY LITERALS OF A CLAUSE
-%% TODO: IMPROVE AS EXPENSIVE
-%% grounding is > c * (n choose k), where n = |Herbrand base| and k = MaxN
-body_size(Rule,N):-
-    clause(Rule),
-    max_body(MaxN),
-    N > 0,
-    N <= MaxN,
-    #count{P,Vars : body_literal(Rule,P,_,Vars)} == N.
-
 %% USE VARS IN ORDER IN A CLAUSE
 :-
-    clause_var(C,Var1),
-    Var1 > 1,
-    Var2 = 1..Var1-1,
-    not clause_var(C,Var2).
+    head_pred(_,A),
+    body_var(C,Var1),
+    Var1 > A,
+    Var2 = A..Var1-1,
+    not body_var(C,Var2).
 
 %% POSSIBLE VAR
 var(0..N-1):-
     max_vars(N).
 
-%% CLAUSE VAR
+%% CLAUSE VAR (kept for bias files that reference clause_var/2)
 clause_var(C,Var):-
     head_var(C,Var).
 
@@ -148,9 +133,9 @@ var_type(C, Var, Type):-
     pred_arg_type(P, Pos, Type).
 
 var_type(C, Var, Type):-
-    head_literal(C,P,_,Vars),
-    var_pos(Var,Vars,Pos),
-    pred_arg_type(P, Pos, Type).
+    clause(C),
+    fixed_var_type(Var, Type).
+
 %% A variable has at most one type. Two types imply the variable occurs in the clause,
 %% so the guard uses the facts clause/1 and var/1 rather than clause_var/2
 %% head vars have fixed types, and type_mismatch already stops a body literal giving one another type
@@ -168,9 +153,8 @@ deffo_safe(Var):-
 
 %% VAR SAFE IF HEAD INPUT VAR
 safe_bvar(Rule,Var):-
-    head_literal(Rule,P,_,Vars),
-    var_pos(Var,Vars,Pos),
-    direction_(P,Pos,in).
+    clause(Rule),
+    deffo_safe(Var).
 
 %% an output var is safe if all input vars are safe
 safe_bvar(Rule,Var):-
