@@ -337,7 +337,7 @@ def deduce_non_singletons(settings, solver):
             if not singleton_vars or any(x <= singleton_vars for x in emitted[p]):
                 continue
             # The conditions are listed in variable order so the constraint text is the same in every run
-            conditions = ','.join(f'singleton({guard}{v})' for v in args if v in singleton_vars)
+            conditions = ','.join(f'used_at_most_once({guard}{v})' for v in args if v in singleton_vars)
             cons.append(f':- body_literal({clause}, {p}, {arity[p]}, {format_args(args)}), {conditions}.')
             emitted[p].add(singleton_vars)
     # Sorted so the order does not depend on the iteration order of settings.body_preds

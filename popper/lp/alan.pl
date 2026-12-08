@@ -9,10 +9,11 @@
 
 #show body_literal/4.
 
-singleton(V):-
+%% V occurs in at most one body literal; uses pair it with a body literal containing V
+used_at_most_once(V):-
     var(V),
     not head_var(_, V),
-    #count{P, Vars : body_literal(_, P, _, Vars), var_member(V, Vars)} == 1.
+    #count{P, Vars : body_literal(_, P, _, Vars), var_member(V, Vars)} < 2.
 
 %% max_size(K):-
 %%     custom_max_size(K).
@@ -206,294 +207,294 @@ bad_body(P,Vars):-
 :- body_literal(_,P,_,(V0,V1)),
   body_literal(_,P,_,(V0R,V1)),
   V0 != V0R,
-  singleton(V0R).
+  used_at_most_once(V0R).
 
 :- body_literal(_,P,_,(V0,V1)),
   body_literal(_,P,_,(V0,V1R)),
   V1 != V1R,
-  singleton(V1R).
+  used_at_most_once(V1R).
 
 :- body_literal(_,P,_,(V0,V1,V2)),
   body_literal(_,P,_,(V0R,V1,V2)),
   V0 != V0R,
-  singleton(V0R).
+  used_at_most_once(V0R).
 
 :- body_literal(_,P,_,(V0,V1,V2)),
   body_literal(_,P,_,(V0,V1R,V2)),
   V1 != V1R,
-  singleton(V1R).
+  used_at_most_once(V1R).
 
 :- body_literal(_,P,_,(V0,V1,V2)),
   body_literal(_,P,_,(V0,V1,V2R)),
   V2 != V2R,
-  singleton(V2R).
+  used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2)),
   body_literal(_,P,_,(V0R,V1R,V2)),
   V0 != V0R,
   V1 != V1R,
-  singleton(V0R),
-  singleton(V1R).
+  used_at_most_once(V0R),
+  used_at_most_once(V1R).
 
 :- body_literal(_,P,_,(V0,V1,V2)),
   body_literal(_,P,_,(V0R,V1,V2R)),
   V0 != V0R,
   V2 != V2R,
-  singleton(V0R),
-  singleton(V2R).
+  used_at_most_once(V0R),
+  used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2)),
   body_literal(_,P,_,(V0,V1R,V2R)),
   V1 != V1R,
   V2 != V2R,
-  singleton(V1R),
-  singleton(V2R).
+  used_at_most_once(V1R),
+  used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0R,V1,V2,V3)),
   V0 != V0R,
-  singleton(V0R).
+  used_at_most_once(V0R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0,V1R,V2,V3)),
   V1 != V1R,
-  singleton(V1R).
+  used_at_most_once(V1R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0,V1,V2R,V3)),
   V2 != V2R,
-  singleton(V2R).
+  used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0,V1,V2,V3R)),
   V3 != V3R,
-  singleton(V3R).
+  used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0R,V1R,V2,V3)),
   V0 != V0R,
   V1 != V1R,
-  singleton(V0R),
-  singleton(V1R).
+  used_at_most_once(V0R),
+  used_at_most_once(V1R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0R,V1,V2R,V3)),
   V0 != V0R,
   V2 != V2R,
-  singleton(V0R),
-  singleton(V2R).
+  used_at_most_once(V0R),
+  used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0R,V1,V2,V3R)),
   V0 != V0R,
   V3 != V3R,
-  singleton(V0R),
-  singleton(V3R).
+  used_at_most_once(V0R),
+  used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0,V1R,V2R,V3)),
   V1 != V1R,
   V2 != V2R,
-  singleton(V1R),
-  singleton(V2R).
+  used_at_most_once(V1R),
+  used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0,V1R,V2,V3R)),
   V1 != V1R,
   V3 != V3R,
-  singleton(V1R),
-  singleton(V3R).
+  used_at_most_once(V1R),
+  used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0,V1,V2R,V3R)),
   V2 != V2R,
   V3 != V3R,
-  singleton(V2R),
-  singleton(V3R).
+  used_at_most_once(V2R),
+  used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0R,V1R,V2R,V3)),
   V0 != V0R,
   V1 != V1R,
   V2 != V2R,
-  singleton(V0R),
-  singleton(V1R),
-  singleton(V2R).
+  used_at_most_once(V0R),
+  used_at_most_once(V1R),
+  used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0R,V1R,V2,V3R)),
   V0 != V0R,
   V1 != V1R,
   V3 != V3R,
-  singleton(V0R),
-  singleton(V1R),
-  singleton(V3R).
+  used_at_most_once(V0R),
+  used_at_most_once(V1R),
+  used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0R,V1,V2R,V3R)),
   V0 != V0R,
   V2 != V2R,
   V3 != V3R,
-  singleton(V0R),
-  singleton(V2R),
-  singleton(V3R).
+  used_at_most_once(V0R),
+  used_at_most_once(V2R),
+  used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3)),
   body_literal(_,P,_,(V0,V1R,V2R,V3R)),
   V1 != V1R,
   V2 != V2R,
   V3 != V3R,
-  singleton(V1R),
-  singleton(V2R),
-  singleton(V3R).
+  used_at_most_once(V1R),
+  used_at_most_once(V2R),
+  used_at_most_once(V3R).
 
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1,V2,V3,V4)),
   V0 != V0R,
-  singleton(V0R).
+  used_at_most_once(V0R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1R,V2,V3,V4)),
   V1 != V1R,
-  singleton(V1R).
+  used_at_most_once(V1R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1,V2R,V3,V4)),
   V2 != V2R,
-  singleton(V2R).
+  used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1,V2,V3R,V4)),
   V3 != V3R,
-  singleton(V3R).
+  used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1,V2,V3,V4R)),
   V4 != V4R,
-  singleton(V4R).
+  used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1R,V2,V3,V4)),
   V0 != V0R, V1 != V1R,
-  singleton(V0R), singleton(V1R).
+  used_at_most_once(V0R), used_at_most_once(V1R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1,V2R,V3,V4)),
   V0 != V0R, V2 != V2R,
-  singleton(V0R), singleton(V2R).
+  used_at_most_once(V0R), used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1,V2,V3R,V4)),
   V0 != V0R, V3 != V3R,
-  singleton(V0R), singleton(V3R).
+  used_at_most_once(V0R), used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1,V2,V3,V4R)),
   V0 != V0R, V4 != V4R,
-  singleton(V0R), singleton(V4R).
+  used_at_most_once(V0R), used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1R,V2R,V3,V4)),
   V1 != V1R, V2 != V2R,
-  singleton(V1R), singleton(V2R).
+  used_at_most_once(V1R), used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1R,V2,V3R,V4)),
   V1 != V1R, V3 != V3R,
-  singleton(V1R), singleton(V3R).
+  used_at_most_once(V1R), used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1R,V2,V3,V4R)),
   V1 != V1R, V4 != V4R,
-  singleton(V1R), singleton(V4R).
+  used_at_most_once(V1R), used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1,V2R,V3R,V4)),
   V2 != V2R, V3 != V3R,
-  singleton(V2R), singleton(V3R).
+  used_at_most_once(V2R), used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1,V2R,V3,V4R)),
   V2 != V2R, V4 != V4R,
-  singleton(V2R), singleton(V4R).
+  used_at_most_once(V2R), used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1,V2,V3R,V4R)),
   V3 != V3R, V4 != V4R,
-  singleton(V3R), singleton(V4R).
+  used_at_most_once(V3R), used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1R,V2R,V3,V4)),
   V0!=V0R,V1!=V1R,V2!=V2R,
-  singleton(V0R),singleton(V1R),singleton(V2R).
+  used_at_most_once(V0R),used_at_most_once(V1R),used_at_most_once(V2R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1R,V2,V3R,V4)),
   V0!=V0R,V1!=V1R,V3!=V3R,
-  singleton(V0R),singleton(V1R),singleton(V3R).
+  used_at_most_once(V0R),used_at_most_once(V1R),used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1R,V2,V3,V4R)),
   V0!=V0R,V1!=V1R,V4!=V4R,
-  singleton(V0R),singleton(V1R),singleton(V4R).
+  used_at_most_once(V0R),used_at_most_once(V1R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1,V2R,V3R,V4)),
   V0!=V0R,V2!=V2R,V3!=V3R,
-  singleton(V0R),singleton(V2R),singleton(V3R).
+  used_at_most_once(V0R),used_at_most_once(V2R),used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1,V2R,V3,V4R)),
   V0!=V0R,V2!=V2R,V4!=V4R,
-  singleton(V0R),singleton(V2R),singleton(V4R).
+  used_at_most_once(V0R),used_at_most_once(V2R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1,V2,V3R,V4R)),
   V0!=V0R,V3!=V3R,V4!=V4R,
-  singleton(V0R),singleton(V3R),singleton(V4R).
+  used_at_most_once(V0R),used_at_most_once(V3R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1R,V2R,V3R,V4)),
   V1!=V1R,V2!=V2R,V3!=V3R,
-  singleton(V1R),singleton(V2R),singleton(V3R).
+  used_at_most_once(V1R),used_at_most_once(V2R),used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1R,V2R,V3,V4R)),
   V1!=V1R,V2!=V2R,V4!=V4R,
-  singleton(V1R),singleton(V2R),singleton(V4R).
+  used_at_most_once(V1R),used_at_most_once(V2R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1R,V2,V3R,V4R)),
   V1!=V1R,V3!=V3R,V4!=V4R,
-  singleton(V1R),singleton(V3R),singleton(V4R).
+  used_at_most_once(V1R),used_at_most_once(V3R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1,V2R,V3R,V4R)),
   V2!=V2R,V3!=V3R,V4!=V4R,
-  singleton(V2R),singleton(V3R),singleton(V4R).
+  used_at_most_once(V2R),used_at_most_once(V3R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1R,V2R,V3R,V4)),
   V0!=V0R,V1!=V1R,V2!=V2R,V3!=V3R,
-  singleton(V0R),singleton(V1R),singleton(V2R),singleton(V3R).
+  used_at_most_once(V0R),used_at_most_once(V1R),used_at_most_once(V2R),used_at_most_once(V3R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1R,V2R,V3,V4R)),
   V0!=V0R,V1!=V1R,V2!=V2R,V4!=V4R,
-  singleton(V0R),singleton(V1R),singleton(V2R),singleton(V4R).
+  used_at_most_once(V0R),used_at_most_once(V1R),used_at_most_once(V2R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1R,V2,V3R,V4R)),
   V0!=V0R,V1!=V1R,V3!=V3R,V4!=V4R,
-  singleton(V0R),singleton(V1R),singleton(V3R),singleton(V4R).
+  used_at_most_once(V0R),used_at_most_once(V1R),used_at_most_once(V3R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0R,V1,V2R,V3R,V4R)),
   V0!=V0R,V2!=V2R,V3!=V3R,V4!=V4R,
-  singleton(V0R),singleton(V2R),singleton(V3R),singleton(V4R).
+  used_at_most_once(V0R),used_at_most_once(V2R),used_at_most_once(V3R),used_at_most_once(V4R).
 
 :- body_literal(_,P,_,(V0,V1,V2,V3,V4)),
   body_literal(_,P,_,(V0,V1R,V2R,V3R,V4R)),
   V1!=V1R,V2!=V2R,V3!=V3R,V4!=V4R,
-  singleton(V1R),singleton(V2R),singleton(V3R),singleton(V4R).
+  used_at_most_once(V1R),used_at_most_once(V2R),used_at_most_once(V3R),used_at_most_once(V4R).
