@@ -45,6 +45,8 @@ def format_literal_janus(literal):
 
 def rule_has_redundant_literal(rule):
     head, body = rule
+    if len({lit.predicate for lit in body}) == len(body):
+        return False
     lits = tuple(format_literal_janus(lit) for lit in body)
     if head:
         lits = (f"not_{format_literal_janus(head)}",) + lits

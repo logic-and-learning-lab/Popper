@@ -45,7 +45,9 @@ class Generator:
         self.deferred_cons = defaultdict(list)
 
         encoding = self._build_encoding(bkcons or [])
-        solver = clingo.Control(['--heuristic=Domain', '-Wnone'])
+        # frumpy keeps --trans-ext=no, whereas tweety's dynamic setting
+        # bloats 1 { body_literal(...) } M (over 10x clasp vars on connect4team)
+        solver = clingo.Control(['--configuration=frumpy', '--heuristic=Domain', '-Wnone'])
         solver.configuration.solve.models = 0
         solver.add('base', [], encoding)
         solver.ground([('base', [])])
@@ -74,7 +76,7 @@ class Generator:
         encoding.extend(self._build_symmetry_breaking_constraints())
 
         encoding.extend(bkcons)
-        DEFAULT_HEURISTIC = "#heuristic size(N). [1000-N,true]"
+        DEFAULT_HEURISTIC = "#heuristic at_most(N). [1000-N,true]"
         encoding.append(DEFAULT_HEURISTIC)
 
         return '\n'.join(encoding)
@@ -82,16 +84,21 @@ class Generator:
     def _build_symmetry_breaking_constraints(self):
         encoding = []
         head_arity = len(self.settings.head_literal.arguments)
-        encoding.append(f'head_vars({head_arity}, {tuple(range(head_arity))}).')
-        arities = set(a for p, a in self.settings.body_preds)
-        arities.add(head_arity)
-        for arity in arities:
+        head_tup = tuple(range(head_arity))
+        encoding.append(f'head_vars({head_arity}, {head_tup}).')
+        body_arities = {a for _, a in self.settings.body_preds}
+        for arity in body_arities:
             for xs in permutations(range(self.settings.max_vars), arity):
                 encoding.append(f'vars({arity}, {tuple(xs)}).')
-                encoding.append(f'ordered_vars({tuple(xs)},{tuple(sorted(xs))}).')
-        encoding.extend(var_pos_rules(arities))
+                if arity >= 2:
+                    encoding.append(f'ordered_vars({tuple(xs)},{tuple(sorted(xs))}).')
+        encoding.extend(var_pos_rules(body_arities))
+        if head_arity not in body_arities:
+            for i in range(head_arity):
+                encoding.append(f'var_pos({i}, {head_tup}, {i}).')
 
-        encoding.extend(self._build_ordering_constraints(arities))
+        if body_arities:
+            encoding.extend(self._build_ordering_constraints(body_arities))
 
         if self.settings.head_types:
             type_encoding = set()
@@ -144,10 +151,12 @@ class Generator:
         for k in range(max_arity - 1):
             v0 = f'V{k}'
             v1 = f'V{k+1}'
-            order_cons.append(f'seen_lower(Vars1, V):- V={v1}-1, Vars1 = ({xs1}), {v0} < V < {v1}, lower(Vars1, Vars2), var_tuple(Vars1), appears(Vars2), var_member(V, Vars2), not head_var(_,V).')
-            order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0} < V < {v1}, var(V).')
+            # variable ids are contiguous, so some id lies strictly between v0 and v1 iff v0+1 < v1
+            order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0}+1 < {v1}.')
 
         order_cons.append(f'gap(({xs1}),V):- gap_(({xs1}), _), #max' + '{X :gap_((' + xs1 + '), X)} == V.')
+        # the constraint below only reads seen_lower at the largest gap
+        order_cons.append('seen_lower(Vars1,V):- gap(Vars1,V), lower(Vars1,Vars2), appears(Vars2), var_member(V,Vars2), not head_var(_,V).')
         order_cons.append(f':- appears(({xs1})), gap(({xs1}), V), not seen_lower(({xs1}),V), not head_var(_,V).')
 
         return order_cons
@@ -156,8 +165,7 @@ class Generator:
         self.symbol_to_literal = {}
         cache_signatures = (
             ('body_literal', 4),
-            ('body_size', 2),
-            ('size', 1),
+            ('at_most', 1),
         )
         for name, arity in cache_signatures:
             for sym_atom in self.solver.symbolic_atoms.by_signature(name, arity):
@@ -204,9 +212,9 @@ class Generator:
         if size in self.pruned_sizes:
             return
         self.pruned_sizes.add(size)
-        atom = self.cached_clingo_atoms.get((True, "size", (size,)))
+        atom = self.cached_clingo_atoms.get((True, 'at_most', (size - 2,)))
         if atom:
-            self.model.context.add_nogood([atom])
+            self.model.context.add_nogood([-atom])
 
     def constrain(self, cons):
         add_nogood = self.model.context.add_nogood
@@ -253,7 +261,8 @@ class Generator:
         rule = next(iter(prog))
         num_literals = len(rule[1])
         for body in self.find_variants(rule, max_rule_vars=True):
-            body.append(self.cached_clingo_atoms[(True, 'body_size', (0, num_literals))])
+            if len(body) < self.settings.max_body:
+                body.append(self.cached_clingo_atoms[(True, 'at_most', (len(body),))])
             yield body
 
     def find_variants(self, rule, max_rule_vars=False):

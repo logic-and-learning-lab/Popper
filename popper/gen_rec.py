@@ -32,6 +32,8 @@ class Generator:
         self.state = state
         self.settings = settings
         self.seen_handles = set()
+        self.seen_once = set()
+        self.queued_handles = set()
         self.assigned = {}
         self.seen_symbols = {}
         self.cached_clingo_atoms = {}
@@ -177,10 +179,12 @@ class Generator:
         for k in range(max_arity - 1):
             v0 = f'V{k}'
             v1 = f'V{k+1}'
-            order_cons.append(f'seen_lower(Rule, Vars1, V):- V={v1}-1, Vars1 = ({xs1}), {v0} < V < {v1}, lower(Vars1, Vars2), var_tuple(Vars1), appears(Rule, Vars2), var_member(V, Vars2), not is_head_var(V).')
-            order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0} < V < {v1}, var(V).')
+            # variable ids are contiguous, so some id lies strictly between v0 and v1 iff v0+1 < v1
+            order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0}+1 < {v1}.')
 
         order_cons.append(f'gap(({xs1}),V):- gap_(({xs1}), _), #max' + '{X :gap_((' + xs1 + '), X)} == V.')
+        # the constraint below only reads seen_lower at the largest gap
+        order_cons.append('seen_lower(Rule,Vars1,V):- gap(Vars1,V), lower(Vars1,Vars2), appears(Rule,Vars2), var_member(V,Vars2), not is_head_var(V).')
         order_cons.append(f':- appears(Rule,({xs1})), gap(({xs1}), V), not seen_lower(Rule,({xs1}),V), not is_head_var(V).')
 
         return order_cons
@@ -411,6 +415,15 @@ class Generator:
         cached_handles[rule] = handle
         return handle
 
+    def _maybe_queue_seen_rule(self, handle, rule, is_rec):
+        if handle in self.seen_handles or handle in self.queued_handles:
+            return
+        if handle in self.seen_once:
+            self.queued_handles.add(handle)
+            self.new_seen_rules.update(self.build_seen_rule2(rule, is_rec))
+        else:
+            self.seen_once.add(handle)
+
     def build_specialisation_constraint3(self, prog, size=None):
 
         if len(prog) == 1:
@@ -425,8 +438,6 @@ class Generator:
                     con.append((True, 'program_size_at_least', (size,)))
                 yield frozenset(con)
                 return
-
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
 
             for variant in self.find_variants3(rule):
                 con = []
@@ -444,7 +455,7 @@ class Generator:
         if handle in self.seen_handles:
             bases.append(frozenset([(True, 'seen_rule', (handle, 0))]))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(base, False))
+            self._maybe_queue_seen_rule(handle, base, False)
             for body in self.find_variants3(base, ruleid=0):
                 body = list(body)
                 bases.append(frozenset(body))
@@ -455,7 +466,7 @@ class Generator:
         if handle in self.seen_handles:
             recs.append(frozenset([(True, 'seen_rule', (handle, 1))]))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(rec, True))
+            self._maybe_queue_seen_rule(handle, rec, True)
             for body in self.find_variants3(rec, ruleid=1):
                 body = list(body)
                 recs.append(frozenset(body))
@@ -484,7 +495,6 @@ class Generator:
                 yield frozenset(con)
                 return
 
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
             for variant in self.find_variants3(rule, max_rule_vars=True):
                 con = []
                 con.extend(variant)
@@ -676,8 +686,6 @@ class Generator:
             # AC: THIS CONDITION FAILS BUT I CANNOT REMEMBER WHY
 
         head, body_ = rule
-        if handle not in self.seen_handles:
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
 
         for body in self.find_variants3(rule, 0):
             body = list(body)
