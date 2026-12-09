@@ -1,5 +1,6 @@
 import re
 import clingo
+from collections import defaultdict
 from importlib import resources
 from . util import GENERALISATION, SPECIALISATION, UNSAT, BANISH, Literal, var_pos_rules
 from itertools import permutations
@@ -38,6 +39,10 @@ class Generator:
         self.settings = settings
         self.cached_clingo_atoms = {}
         self.pruned_sizes = set()
+        # current program size, which never decreases because the solver enumerates smaller sizes first
+        self.current_size = 0
+        # deferred_cons[n] holds programs whose specialisation constraints apply from size n
+        self.deferred_cons = defaultdict(list)
 
         encoding = self._build_encoding(bkcons or [])
         solver = clingo.Control(['--heuristic=Domain', '-Wnone'])
@@ -67,13 +72,6 @@ class Generator:
         encoding.append(f'max_vars({self.settings.max_vars}).')
 
         encoding.extend(self._build_symmetry_breaking_constraints())
-
-        if self.settings.noisy:
-            NOISY_ENCODING = """
-            program_bounds(0..K):- max_size(K).
-            program_size_at_least(M):- size(N), program_bounds(M), M <= N.
-            """
-            encoding.append(NOISY_ENCODING)
 
         encoding.extend(bkcons)
         DEFAULT_HEURISTIC = "#heuristic size(N). [1000-N,true]"
@@ -160,7 +158,6 @@ class Generator:
             ('body_literal', 4),
             ('body_size', 2),
             ('size', 1),
-            ('program_size_at_least', 1),
         )
         for name, arity in cache_signatures:
             for sym_atom in self.solver.symbolic_atoms.by_signature(name, arity):
@@ -185,8 +182,23 @@ class Generator:
                 if model is None:
                     return
                 self.model = model
-                rule = head, frozenset([symbol_to_literal[atom] for atom in model.symbols(shown=True)])
+                shown = model.symbols(shown=True)
+                # a program is one rule, therefore its size is the number of body literals plus one
+                model_size = len(shown) + 1
+                if model_size > self.current_size:
+                    self.current_size = model_size
+                    # the current model is not checked against the new constraints, so at most one redundant program is tested per size
+                    self._flush_deferred_constraints()
+                rule = head, frozenset([symbol_to_literal[atom] for atom in shown])
             yield frozenset((rule,))
+
+    def _flush_deferred_constraints(self):
+        """add the deferred constraints that apply at the current size"""
+        add_nogood = self.model.context.add_nogood
+        for size in [s for s in self.deferred_cons if s <= self.current_size]:
+            for prog in self.deferred_cons.pop(size):
+                for ground_body in self.find_variants(next(iter(prog))):
+                    add_nogood(ground_body)
 
     def prune_size(self, size):
         if size in self.pruned_sizes:
@@ -227,20 +239,21 @@ class Generator:
                 yield rule
 
     def build_specialisation_constraint(self, prog, size=None):
-        rule = next(iter(prog))
-        if not size:
-            yield from self.find_variants(rule)
-            return
-        size_literal = self.cached_clingo_atoms[(True, 'program_size_at_least', (size,))]
-        for body in self.find_variants(rule):
-            yield body + [size_literal]
+        # no size literal is needed because every remaining model has size >= current_size
+        if size is None or size <= self.current_size:
+            return self.find_variants(next(iter(prog)))
+        # ignore larger sizes because a rule has size at most max_body + 1
+        if size <= self.settings.max_body + 1:
+            self.deferred_cons[size].append(prog)
+        return ()
 
     def build_generalisation_constraint(self, prog, size=None):
+        # sized generalisation constraints only occur with recursion or predicate invention, which this generator never handles
+        assert size is None
         rule = next(iter(prog))
+        num_literals = len(rule[1])
         for body in self.find_variants(rule, max_rule_vars=True):
-            body.append(self.cached_clingo_atoms[(True, 'body_size', (0, len(body)))])
-            if size:
-                body.append(self.cached_clingo_atoms[(True, 'program_size_at_least', (size,))])
+            body.append(self.cached_clingo_atoms[(True, 'body_size', (0, num_literals))])
             yield body
 
     def find_variants(self, rule, max_rule_vars=False):
