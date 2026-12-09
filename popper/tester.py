@@ -3,7 +3,7 @@ from importlib import resources
 from janus_swi import query_once, consult
 from functools import cache, lru_cache
 from contextlib import contextmanager
-from . util import order_prog, prog_is_recursive, calc_rule_size, calc_prog_size, format_rule, Literal, mdl_score, order_rule, canonicalise_prog_hash
+from . util import order_prog, prog_is_recursive, rule_is_recursive, calc_rule_size, calc_prog_size, format_rule, Literal, mdl_score, order_rule, canonicalise, canonicalise_prog_hash, has_valid_directions
 from . bkcons import deduce_neg_example_recalls
 from bitarray import frozenbitarray
 from bitarray.util import ones, zeros
@@ -302,6 +302,7 @@ class Tester():
         self.compact_prog_inconsistent[prog_hash] = int(res)
         return res
 
+    @lru_cache(50_000)
     def is_body_sat(self, body):
         return bool_query(self.parse_body(body))
 
@@ -335,7 +336,32 @@ class Tester():
         else:
             if self.settings.noisy:
                 return self._query_prog(prog, 'covers_at_least_k_pos(K)', {'K': calc_prog_size(prog) + 1})['truth']
+            if not self.settings.pi_enabled:
+                res = self._sat_from_base_rules(prog)
+                if res is not None:
+                    return res
             return self._query_prog(prog, 'sat')['truth']
+
+    def _sat_from_base_rules(self, prog):
+        """Decide whether a noiseless multi-rule program is SAT from its base rules alone
+
+        Return None if the base rules do not decide it
+        If a base rule is cached as covering a positive example then the program is SAT because adding rules never removes consequences
+        If no base rule body is satisfiable then the recursive rules derive nothing so the program is UNSAT
+        The body check queries each body with every variable unbound so it only runs on datalog BK
+        """
+        bases = [rule for rule in prog if not rule_is_recursive(rule)]
+        for base in bases:
+            idx = self.compact_pos_covered.get(canonicalise_prog_hash((base,), self.settings.max_vars), -1)
+            if idx >= 0 and self._intern_pool.lookup(idx).any():
+                return True
+        if self.settings.datalog and bases and all(
+            body and has_valid_directions((None, body), self.settings)
+            and not self.is_body_sat(canonicalise((None, body))[1])
+            for _, body in bases
+        ):
+            return False
+        return None
 
     # called by the allsat code
     # tries to determine whether literal is implied by body for the negative examples
