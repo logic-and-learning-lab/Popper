@@ -3,11 +3,9 @@ from pysat.card import *
 import clingo
 import operator
 import numbers
-import clingo.script
 from importlib import resources
 from collections import defaultdict
 from . util import rule_is_recursive, GENERALISATION, SPECIALISATION, UNSAT, REDUNDANCY_CONSTRAINT1, REDUNDANCY_CONSTRAINT2, TMP_ANDY, BANISH, Literal, var_pos_rules
-clingo.script.enable_python()
 from clingo import Function, Number, Tuple_
 from itertools import permutations
 from . import stats
@@ -34,6 +32,8 @@ class Generator:
         self.state = state
         self.settings = settings
         self.seen_handles = set()
+        self.seen_once = set()
+        self.queued_handles = set()
         self.assigned = {}
         self.seen_symbols = {}
         self.cached_clingo_atoms = {}
@@ -52,7 +52,7 @@ class Generator:
         self.new_ground_cons = set()
 
         encoding = []
-        alan = resources.files(__package__).joinpath("lp/alan-old.pl").read_text()
+        alan = resources.files(__package__).joinpath("lp/alan-rec.pl").read_text()
         encoding.append(alan)
 
         with open(settings.bias_file) as f:
@@ -60,10 +60,14 @@ class Generator:
         bias_text = re.sub(r'max_vars\(\d*\).','', bias_text)
         bias_text = re.sub(r'max_body\(\d*\).','', bias_text)
         bias_text = re.sub(r'max_clauses\(\d*\).','', bias_text)
+        for p, a in self.settings.pointless:
+            bias_text = re.sub(rf'body_pred\({p},\s*{a}\)\.', '', bias_text)
+            bias_text = re.sub(rf'constant\({p},.*?\).*', '', bias_text, flags=re.MULTILINE)
         encoding.append(bias_text)
         encoding.append(f'max_clauses({settings.max_rules}).')
         encoding.append(f'max_body({settings.max_body}).')
         encoding.append(f'max_vars({settings.max_vars}).')
+        assert(settings.recursion_enabled)
 
         # ADD VARS, DIRECTIONS, AND TYPES
         head_arity = len(settings.head_literal.arguments)
@@ -73,7 +77,26 @@ class Generator:
         for arity in arities:
             for xs in permutations(range(settings.max_vars), arity):
                 encoding.append(f'vars({arity}, {tuple(xs)}).')
+                encoding.append(f'ordered_vars({tuple(xs)},{tuple(sorted(xs))}).')
         encoding.extend(var_pos_rules(arities))
+
+        if settings.head_types:
+            type_encoding = set()
+            head_str_types = str(tuple(settings.head_types)).replace("'", "")
+            for i, x in enumerate(settings.head_types):
+                type_encoding.add(f'type_pos({head_str_types}, {i}, {x}).')
+            for pred, pred_types in settings.body_types.items():
+                str_types = str(tuple(pred_types)).replace("'", "")
+                for i, x in enumerate(pred_types):
+                    type_encoding.add(f'type_pos({str_types}, {i}, {x}).')
+            encoding.extend(type_encoding)
+
+        for pred, xs in settings.directions.items():
+            for i, v in xs.items():
+                if v == '+':
+                    encoding.append(f'direction_({pred}, {i}, in).')
+                if v == '-':
+                    encoding.append(f'direction_({pred}, {i}, out).')
 
 
         assert(not settings.pi_enabled)
@@ -99,7 +122,7 @@ class Generator:
         #external size_in_literals(n).
         :-
             size_in_literals(n),
-            #sum{K+1,Clause : body_size(Clause,K)} != n.
+            not size(n).
         """
         solver.add('number_of_literals', ['n'], NUM_OF_LITERALS)
 
@@ -107,6 +130,23 @@ class Generator:
         solver.add('base', [], encoding)
         solver.ground([('base', [])])
         self.solver = solver
+        self._build_caches()
+
+    def _build_caches(self):
+        self.valid_body_literals = set()
+        seen_symbols = self.seen_symbols
+        for sym_atom in self.solver.symbolic_atoms.by_signature('body_literal', 4):
+            a = sym_atom.symbol.arguments
+            key = (a[0].number, a[1].name, a[2].number, tuple(v.number for v in a[3].arguments))
+            self.valid_body_literals.add(key)
+            seen_symbols[('body_literal', key)] = sym_atom.literal
+        for sym_atom in self.solver.symbolic_atoms.by_signature('body_size', 2):
+            a = sym_atom.symbol.arguments
+            seen_symbols[('body_size', (a[0].number, a[1].number))] = sym_atom.literal
+        for name in ('clause', 'size', 'program_size_at_least'):
+            for sym_atom in self.solver.symbolic_atoms.by_signature(name, 1):
+                a = sym_atom.symbol.arguments
+                seen_symbols[(name, (a[0].number,))] = sym_atom.literal
 
     def _build_ordering_constraints(self, arities):
         order_cons = []
@@ -122,7 +162,7 @@ class Generator:
                 prefix = xs1
 
             order_cons.append(f'appears(Rule,({prefix})):- body_literal(Rule,_,_,({xs2})), ordered_vars(({xs2}), ({xs1})).')
-            order_cons.append(f'var_tuple(({prefix})):- body_pred(P,{arity}), vars({arity},Vars), not bad_body(P,Vars), not type_mismatch(P,Vars), ordered_vars(Vars,OrderedVars), OrderedVars=({xs1}).')
+            order_cons.append(f'var_tuple(({prefix})):- body_aux(P,{arity}), vars({arity},Vars), not bad_body(P,{arity},Vars), not type_mismatch(P,Vars), ordered_vars(Vars,OrderedVars), OrderedVars=({xs1}).')
             # padded membership is only read by seen_lower, via lower/2, which requires var_tuple/1
             # at max arity there is no padding, so the rule would be a tautology
             if arity < max_arity:
@@ -139,16 +179,18 @@ class Generator:
         for k in range(max_arity - 1):
             v0 = f'V{k}'
             v1 = f'V{k+1}'
-            order_cons.append(f'seen_lower(Rule, Vars1, V):- V={v1}-1, Vars1 = ({xs1}), {v0} < V < {v1}, lower(Vars1, Vars2), var_tuple(Vars1), appears(Rule, Vars2), var_member(V, Vars2), not head_var(Rule,V).')
-            order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0} < V < {v1}, var(V).')
+            # variable ids are contiguous, so some id lies strictly between v0 and v1 iff v0+1 < v1
+            order_cons.append(f'gap_(({xs1}),{v1}-1):- var_tuple(({xs1})), {v0}+1 < {v1}.')
 
         order_cons.append(f'gap(({xs1}),V):- gap_(({xs1}), _), #max' + '{X :gap_((' + xs1 + '), X)} == V.')
-        order_cons.append(f':- appears(Rule,({xs1})), gap(({xs1}), V), not seen_lower(Rule,({xs1}),V), not head_var(Rule,V).')
+        # the constraint below only reads seen_lower at the largest gap
+        order_cons.append('seen_lower(Rule,Vars1,V):- gap(Vars1,V), lower(Vars1,Vars2), appears(Rule,Vars2), var_member(V,Vars2), not is_head_var(V).')
+        order_cons.append(f':- appears(Rule,({xs1})), gap(({xs1}), V), not seen_lower(Rule,({xs1}),V), not is_head_var(V).')
 
         return order_cons
 
     def get_prog(self):
-        size = 0
+        size = 2
         while True:
             if size > self.state.max_literals:
                 return
@@ -168,11 +210,10 @@ class Generator:
 
 
     def gen_symbol(self, literal, backend):
-        sign, pred, args = literal
-        k = hash(literal)
-        if k in self.seen_symbols:
-            symbol = self.seen_symbols[k]
-        else:
+        _sign, pred, args = literal
+        k = (pred, args)
+        symbol = self.seen_symbols.get(k)
+        if symbol is None:
             symbol = backend.add_atom(atom_to_symbol(pred, args))
             self.seen_symbols[k] = symbol
         return symbol
@@ -296,15 +337,16 @@ class Generator:
         self.solver.assign_external(symbol, True)
 
     def prune_size(self, size):
-        # pass
         if size in self.pruned_sizes:
             return
         self.pruned_sizes.add(size)
-        size_con = [(atom_to_symbol("size", (size,)), True)]
-        self.model.context.add_nogood(size_con)
+        lit = self.seen_symbols.get(('size', (size,)))
+        if lit is not None:
+            self.model.context.add_nogood([lit])
 
     def constrain(self, tmp_new_cons):
         new_cons = set()
+        persist_cons = set()
 
         for xs in tmp_new_cons:
             con_type = xs[0]
@@ -314,58 +356,73 @@ class Generator:
                 con_size = None
                 if self.settings.noisy and len(xs)>2:
                     con_size = xs[2]
-                xs = set(self.build_generalisation_constraint3(con_prog, con_size))
+                persist = len(con_prog) == 1
+                xs = set(self.build_generalisation_constraint3(con_prog, con_size, add_seen=persist))
                 new_cons.update(xs)
+                if persist:
+                    persist_cons.update(xs)
             elif con_type == SPECIALISATION:
                 con_size = None
                 if self.settings.noisy and len(xs)>2:
                     con_size = xs[2]
                 xs = set(self.build_specialisation_constraint3(con_prog, con_size))
                 new_cons.update(xs)
+                persist_cons.update(xs)
             elif con_type == UNSAT:
-                new_cons.update(self.unsat_constraint2(con_prog))
+                xs = set(self.unsat_constraint2(con_prog))
+                new_cons.update(xs)
+                persist_cons.update(xs)
             elif con_type == REDUNDANCY_CONSTRAINT1:
                 xs = set(self.redundancy_constraint1(con_prog))
                 new_cons.update(xs)
+                persist_cons.update(xs)
             elif con_type == REDUNDANCY_CONSTRAINT2:
                 if len(con_prog) == 1:
                     xs = set(self.redundancy_constraint1(con_prog))
                 else:
                     xs = set(self.build_specialisation_constraint3(con_prog))
                 new_cons.update(xs)
+                persist_cons.update(xs)
             elif con_type == TMP_ANDY:
                 assert(False)
             elif con_type == BANISH:
-                xs = set(self.build_banish_constraint(con_prog))
+                xs = set(self.build_banish_constraint(con_prog, add_seen=False))
                 new_cons.update(xs)
 
         tmp = self.model.context.add_nogood
+        seen_get = self.seen_symbols.get
 
         for ground_body in new_cons:
             nogood = []
             for sign, pred, args in ground_body:
-                k = hash((sign, pred, args))
-                try:
-                    x = self.cached_clingo_atoms[k]
-                except KeyError:
-                    x = (atom_to_symbol(pred, args), sign)
-                    self.cached_clingo_atoms[k] = x
-                nogood.append(x)
-            tmp(nogood)
+                lit = seen_get((pred, args))
+                if lit is None:
+                    if sign:
+                        break
+                    continue
+                nogood.append(lit if sign else -lit)
+            else:
+                tmp(nogood)
 
         # add ground cons
-        self.new_ground_cons.update(new_cons)
+        self.new_ground_cons.update(persist_cons)
 
     def make_rule_handle(self, rule):
         cached_handles = self.cached_handles
-        k = hash(rule)
-        if k in cached_handles:
-            return cached_handles[k]
-        head, body = rule
-        body_literals = sorted(body, key = operator.attrgetter('predicate'))
-        handle = ''.join(f'{pred}{"".join(map(str, args))}' for pred, args in [head] + body_literals)
-        cached_handles[k] = handle
+        if rule in cached_handles:
+            return cached_handles[rule]
+        handle = f'r{len(cached_handles)}'
+        cached_handles[rule] = handle
         return handle
+
+    def _maybe_queue_seen_rule(self, handle, rule, is_rec):
+        if handle in self.seen_handles or handle in self.queued_handles:
+            return
+        if handle in self.seen_once:
+            self.queued_handles.add(handle)
+            self.new_seen_rules.update(self.build_seen_rule2(rule, is_rec))
+        else:
+            self.seen_once.add(handle)
 
     def build_specialisation_constraint3(self, prog, size=None):
 
@@ -381,8 +438,6 @@ class Generator:
                     con.append((True, 'program_size_at_least', (size,)))
                 yield frozenset(con)
                 return
-
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
 
             for variant in self.find_variants3(rule):
                 con = []
@@ -400,7 +455,7 @@ class Generator:
         if handle in self.seen_handles:
             bases.append(frozenset([(True, 'seen_rule', (handle, 0))]))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(base, False))
+            self._maybe_queue_seen_rule(handle, base, False)
             for body in self.find_variants3(base, ruleid=0):
                 body = list(body)
                 bases.append(frozenset(body))
@@ -411,7 +466,7 @@ class Generator:
         if handle in self.seen_handles:
             recs.append(frozenset([(True, 'seen_rule', (handle, 1))]))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(rec, True))
+            self._maybe_queue_seen_rule(handle, rec, True)
             for body in self.find_variants3(rec, ruleid=1):
                 body = list(body)
                 recs.append(frozenset(body))
@@ -424,7 +479,7 @@ class Generator:
                     yield r1 | r2 | {(True, 'program_size_at_least', (size,))}
                     # yield frozenset(con)
 
-    def build_generalisation_constraint3(self, prog, size=None):
+    def build_generalisation_constraint3(self, prog, size=None, add_seen=True):
 
         if len(prog) == 1:
             rule = list(prog)[0]
@@ -440,7 +495,6 @@ class Generator:
                 yield frozenset(con)
                 return
 
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
             for variant in self.find_variants3(rule, max_rule_vars=True):
                 con = []
                 con.extend(variant)
@@ -461,7 +515,8 @@ class Generator:
             con.append((True, 'body_size', (0, len(base_body))))
             bases.append(frozenset(con))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(base, False))
+            if add_seen:
+                self.new_seen_rules.update(self.build_seen_rule2(base, False))
             for variant in self.find_variants3(base, ruleid=0, max_rule_vars=True):
                 con = []
                 con.extend(variant)
@@ -476,9 +531,10 @@ class Generator:
             con = []
             con.append((True, 'seen_rule', (handle, 1)))
             con.append((True, 'body_size', (1, len(rec_body))))
-            bases.append(frozenset(con))
+            recs.append(frozenset(con))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(rec, True))
+            if add_seen:
+                self.new_seen_rules.update(self.build_seen_rule2(rec, True))
             for variant in self.find_variants3(rec, ruleid=1, max_rule_vars=True):
                 con = []
                 con.extend(variant)
@@ -495,7 +551,7 @@ class Generator:
                     yield r1 | r2 | {(True, 'program_size_at_least', (size,))}
 
 
-    def build_banish_constraint(self, prog):
+    def build_banish_constraint(self, prog, add_seen=True):
 
         if len(prog) == 1:
             rule = list(prog)[0]
@@ -509,7 +565,8 @@ class Generator:
                 yield frozenset(con)
                 return
 
-            self.new_seen_rules.update(self.build_seen_rule2(rule, False))
+            if add_seen:
+                self.new_seen_rules.update(self.build_seen_rule2(rule, False))
 
             for variant in self.find_variants3(rule, max_rule_vars=True):
                 con = []
@@ -530,7 +587,8 @@ class Generator:
             con.append((True, 'body_size', (0, len(base_body))))
             bases.append(frozenset(con))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(base, False))
+            if add_seen:
+                self.new_seen_rules.update(self.build_seen_rule2(base, False))
             for variant in self.find_variants3(base, ruleid=0, max_rule_vars=True):
                 con = []
                 con.extend(variant)
@@ -545,9 +603,10 @@ class Generator:
             con = []
             con.append((True, 'seen_rule', (handle, 1)))
             con.append((True, 'body_size', (1, len(rec_body))))
-            bases.append(frozenset(con))
+            recs.append(frozenset(con))
         else:
-            self.new_seen_rules.update(self.build_seen_rule2(rec, True))
+            if add_seen:
+                self.new_seen_rules.update(self.build_seen_rule2(rec, True))
             for variant in self.find_variants3(rec, ruleid=1, max_rule_vars=True):
                 con = []
                 con.extend(variant)
@@ -566,15 +625,18 @@ class Generator:
             subset = range(len(head.arguments), len(body_vars | set(head.arguments)))
         else:
             subset = range(len(head.arguments), self.settings.max_vars)
-        subset = range(head_arity, self.settings.max_vars)
+        valid_lits = self.valid_body_literals
         for xs in permutations(subset, len(body_vars)):
             xs = head.arguments + xs
             new_body = []
             for pred, args in body:
                 new_args = tuple(xs[arg] for arg in args)
-                new_literal = (True, 'body_literal', (ruleid, pred, len(new_args), new_args))
-                new_body.append(new_literal)
-            yield frozenset(new_body)
+                key = (ruleid, pred, len(new_args), new_args)
+                if key not in valid_lits:
+                    break
+                new_body.append((True, 'body_literal', key))
+            else:
+                yield frozenset(new_body)
 
     def build_seen_rule2(self, rule, is_rec):
         pi = self.settings.pi_enabled
@@ -590,6 +652,7 @@ class Generator:
         indexes = {x:i for i, x in enumerate(list(body_vars))}
 
         ground_head_args = tuple(range(len(head_vars)))
+        valid_lits = self.valid_body_literals
 
         out = []
         for rule_id in range(self.settings.max_rules):
@@ -602,17 +665,14 @@ class Generator:
                 if pi:
                     new_body.append(('head_literal', (rule_id, head.predicate, len(head.arguments), ground_head_args)))
                 for pred, args in body:
-                    new_args = []
-                    for x in args:
-                        if x in head_vars:
-                            # v = ord(x)- ord('A')
-                            new_args.append(x)
-                        else:
-                            new_args.append(xs[indexes[x]])
-                    new_args = tuple(new_args)
-                    new_body.append(('body_literal', (rule_id, pred, len(args), new_args)))
-                new_rule = (new_head, frozenset(new_body))
-                out.append(new_rule)
+                    new_args = tuple(x if x in head_vars else xs[indexes[x]] for x in args)
+                    key = (rule_id, pred, len(args), new_args)
+                    if key not in valid_lits:
+                        break
+                    new_body.append(('body_literal', key))
+                else:
+                    new_rule = (new_head, frozenset(new_body))
+                    out.append(new_rule)
         return frozenset(out)
 
     # only works with single rule programs
@@ -626,17 +686,14 @@ class Generator:
             # AC: THIS CONDITION FAILS BUT I CANNOT REMEMBER WHY
 
         head, body_ = rule
-        self.seen_handles.update(self.build_seen_rule2(rule, False))
 
         for body in self.find_variants3(rule, 0):
             body = list(body)
-            body.append((True, 'num_recursive', (head.predicate, 0)))
+            body.append((False, 'clause', (1,)))
             yield frozenset(body)
 
         for ruleid in range(1, self.settings.max_rules):
             for body in self.find_variants3(rule, ruleid):
-                body = list(body)
-                body.append((True, 'num_recursive', (head.predicate, 1)))
                 yield frozenset(body)
 
     def unsat_constraint2(self, body):
@@ -644,14 +701,19 @@ class Generator:
         if len(self.settings.body_types) == 0:
             _, body = canonicalise((None, body))
 
-        assignments = self.find_deep_bindings4(body)
+        assignments = list(self.find_deep_bindings4(body))
+        valid_lits = self.valid_body_literals
         for rule_id in range(self.settings.max_rules):
             for assignment in assignments:
                 rule = []
                 for pred, args in body:
                     args2 = tuple(assignment[x] for x in args)
-                    rule.append((True, 'body_literal', (rule_id, pred, len(args), args2)))
-                yield frozenset(rule)
+                    key = (rule_id, pred, len(args), args2)
+                    if key not in valid_lits:
+                        break
+                    rule.append((True, 'body_literal', key))
+                else:
+                    yield frozenset(rule)
 
     def find_deep_bindings4(self, body):
         head_types = self.settings.head_types

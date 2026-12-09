@@ -85,8 +85,8 @@ def prop_constraints(patterns):
             continue
 
         # IMPLIES: P(xs) => Q(ys). Q(ys) is redundant in a rule that contains P(xs).
-        checker = ','.join(f'valid_var(Rule,{v})' for v in ys_set)
-        cons[f'{left}_{right}'] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})), {checker}.'
+        # no valid_var guard: every variable of ys occurs in P(xs), so it is a body variable
+        cons[f'{left}_{right}'] = f'body_literal(Rule,{{p}},{len(xs)},({atom_left})), body_literal(Rule,{{q}},{len(ys)},({atom_right})).'
     return cons
 
 def read_body_atoms(settings, solver):
@@ -140,6 +140,11 @@ def max_group_sizes(rows, masks):
         span = 1
         for c in range(arity):
             if mask[c]:
+                if span * sizes[c] >= 2**63:
+                    # The next key might not fit in 64 bits: renumber the keys seen so far
+                    uniq, key = np.unique(key, return_inverse=True)
+                    key = key.reshape(-1).astype(np.int64)
+                    span = len(uniq)
                 key = key * sizes[c] + dense[c]
                 span *= sizes[c]
         # The recall is the size of the largest group of equal keys. bincount counts
@@ -174,7 +179,8 @@ def deduce_recalls(settings, atoms):
     # Only bounds <= 4 become constraints. A bound on fixed positions S' is implied by an
     # emitted bound on a strict subset S with recall(S) <= recall(S'): literals agreeing on S'
     # also agree on S, so the S' group is inside the S group and can never be larger
-    emitted = {k: r for k, r in all_recalls.items() if r <= 4}
+    # A bound >= max_body is vacuous, as a rule has at most max_body body literals
+    emitted = {k: r for k, r in all_recalls.items() if r <= 4 and r < settings.max_body}
 
     def implied(pred, key, recall):
         fixed = {i for i, bit in enumerate(key) if bit}
@@ -193,21 +199,12 @@ def deduce_recalls(settings, atoms):
         arity = len(key)
         args = [f'V{i}' for i in range(arity)]
         subset_str = ','.join(v for v, k in zip(args, key) if k == 0)
-        fixer_str = format_tuple(v if k else '_' for v, k in zip(args, key))[1:-1]
         args_str = format_tuple(args)[1:-1]
-        # The fixed literal, e.g. p(V0,_), only binds Rule and the bound variables, because the
-        # count already implies such a literal exists. Its wildcards make gringo add projection
-        # atoms that become solver variables. So, with no bound position or a recall of 1, bind
-        # the variables with facts instead: clause(Rule) and var(V) for each bound V. The bound
-        # variables differ because the arguments of a literal are distinct. A recall above 1
-        # keeps the literal, since clasp can then compile the count into larger circuits
+        # bind vars with facts, not a wildcard literal, to avoid projection atoms and shrink the ground program
         bound = [v for v, k in zip(args, key) if k]
-        if not bound or recall == 1:
-            guard = ['clause(Rule)'] + [f'var({v})' for v in bound]
-            guard += [f'{a}!={b}' for a, b in combinations(bound, 2)]
-            fixed = ','.join(guard)
-        else:
-            fixed = f'body_literal(Rule,{pred},{arity},({fixer_str}))'
+        guard = ['clause(Rule)'] + [f'var({v})' for v in bound]
+        guard += [f'{a}!={b}' for a, b in combinations(bound, 2)]
+        fixed = ','.join(guard)
         con = f':- {fixed}, #count{{{subset_str}: body_literal(Rule,{pred},{arity},({args_str}))}} > {recall}.'
         out.append(con)
     return out
@@ -233,7 +230,8 @@ def deduce_type_cons(settings, atoms):
     cons = []
     for arg_type, objects in type_objects.items():
         n = len(objects)
-        if n <= settings.max_vars:
+        # a cap of max_vars is vacuous, as a rule has at most max_vars variables
+        if n < settings.max_vars:
             logger.debug(f'max_vars {arg_type} {n}')
             cons.append(f":- clause(C), #count{{V : var_type(C, V, {arg_type})}} > {n}.")
     return cons
@@ -312,6 +310,9 @@ def deduce_non_singletons(settings, solver):
         args = [f'V{i}' for i in range(a)]
         arg_str = ','.join(args)
         for size in range(1, max_size + 1):
+            # totalN only reads holdsN when the arity is above N, but holds also gives the domains
+            if size > 1 and size >= a:
+                break
             pred_name = f"holds{size}" if size > 1 else "holds"
             for indices in combinations(range(a), size):
                 idx_str = ','.join(map(str, indices))
@@ -324,6 +325,9 @@ def deduce_non_singletons(settings, solver):
     arity = {p: a for p, a in settings.body_preds}
     # emitted[p]: the singleton variable sets of the constraints already added for p
     emitted, cons = defaultdict(set), []
+    rec = settings.recursion_enabled and settings.max_rules == 2 and not settings.pi_enabled
+    clause = 'C' if rec else '_'
+    guard = 'C,' if rec else ''
     for n in range(max_size, 0, -1):
         signature = f'total{n}' if n > 1 else 'total'
         for atom in solver.symbolic_atoms.by_signature(signature, arity=n + 1):
@@ -334,8 +338,8 @@ def deduce_non_singletons(settings, solver):
             if not singleton_vars or any(x <= singleton_vars for x in emitted[p]):
                 continue
             # The conditions are listed in variable order so the constraint text is the same in every run
-            conditions = ','.join(f'singleton({v})' for v in args if v in singleton_vars)
-            cons.append(f':- body_literal(_, {p}, {arity[p]}, {format_args(args)}), {conditions}.')
+            conditions = ','.join(f'used_at_most_once({guard}{v})' for v in args if v in singleton_vars)
+            cons.append(f':- body_literal({clause}, {p}, {arity[p]}, {format_args(args)}), {conditions}.')
             emitted[p].add(singleton_vars)
     # Sorted so the order does not depend on the iteration order of settings.body_preds
     return sorted(cons)
@@ -373,6 +377,38 @@ def redundant_exclusions(found):
             else:
                 kept.append(s)
     return redundant
+
+def symmetry_ban(settings, p, key):
+    """Return (i, j) such that literals of p with V_i > V_j are redundant, or None
+
+    key says p is invariant under the argument permutation g. We keep the
+    lexicographically smallest literal in each orbit, so we ban V_i > V_g(i) where i
+    is the first position g moves. We skip g if it swaps an input and an output
+    """
+    _, ys = key.split('_')
+    g = tuple(ord(c) - ord('a') for c in ys)
+    if settings.has_directions:
+        dirs = settings.directions[p]
+        if any(dirs[k] != dirs[g[k]] for k in range(len(g))):
+            return None
+    i = next(k for k in range(len(g)) if g[k] != k)
+    return (i, g[i])
+
+def swap_order(key):
+    """Return (X, Y) such that adding X < Y keeps one copy of the constraint for key, or None
+
+    If ys is xs permuted by an involution g, swapping the two literals of p(xs), p(ys) gives
+    the same constraint, so gringo grounds every pair twice. Of p(t) and p(g(t)), exactly one
+    has t_i < t_g(i) at the first position i that g moves, so we keep only that copy
+    """
+    left, right = key.split('_')[-2:]
+    if left == right or sorted(left) != sorted(right):
+        return None
+    g = [left.index(c) for c in right]
+    if any(g[g[k]] != k for k in range(len(g))):
+        return None
+    i = next(k for k in range(len(g)) if g[k] != k)
+    return (left[i].upper(), left[g[i]].upper())
 
 def deduce_bk_props(settings, atoms):
     """Find the properties between pairs of body predicates P and Q that hold in the BK.
@@ -440,18 +476,42 @@ def deduce_bk_props(settings, atoms):
                     found.append((f'{left}_{right}', p, q, None))
 
     redundant = redundant_exclusions(found)
-    facts, constraints = [], []
+    bans, constraints = set(), []
     for key, p, q, _ in found:
         logger.debug(f'BKCON prop({key},({p},{q})).')
-        # The built-in symmetry rules read prop(Key,(P,P))
-        if p == q:
-            facts.append(f'{clingo.Function("prop", [clingo.Function(key), clingo.Tuple_([symbol[p], symbol[q]])])}.')
+        # a symmetry of p becomes a ban, which makes the pair constraint redundant
+        if p == q and not key.startswith('not_'):
+            ban = symmetry_ban(settings, p, key)
+            if ban:
+                bans.add(f'sym_ban({symbol[p]},{ban[0]},{ban[1]}).')
+                continue
         if (key, p, q) in redundant:
             continue
-        constraints.append(f':- {cons[key].format(p=p, q=q)}')
+        con = cons[key].format(p=p, q=q)
+        order = swap_order(key) if p == q else None
+        if order:
+            con = f'{con[:-1]}, {order[0]} < {order[1]}.'
+        constraints.append(f':- {con}')
     # The constraint order can change which of several equally good programs the
     # search finds first. Sorting makes the order independent of the loops above.
-    return sorted(facts) + sorted(constraints)
+    return sorted(bans) + sorted(constraints)
+
+def find_type_unreachable_relations(settings):
+    """Body predicates whose types cannot connect to the head's types, so no rule can use them.
+    Skipped with predicate invention, as invented clauses have their own heads"""
+    if not settings.head_types or settings.pi_enabled:
+        return set()
+    reachable = set(settings.head_types)
+    changed = True
+    while changed:
+        changed = False
+        for p, _ in settings.body_preds:
+            ts = set(settings.body_types[p])
+            if ts & reachable and not ts <= reachable:
+                reachable |= ts
+                changed = True
+    return {(p, a) for p, a in settings.body_preds
+            if not set(settings.body_types[p]) <= reachable}
 
 def _bk_type_domains_and_universal(settings, atoms):
     """Return (dom, univ) over BK-only ground atoms for typed body predicates.
@@ -630,6 +690,12 @@ def get_bk_cons(settings, tester):
     pointless = settings.pointless = tester.find_pointless_relations()
     for p, a in pointless:
         logger.info(f'Pointless relation: {p}/{a}')
+    # Remove type-unreachable predicates by the same route as pointless ones
+    unreachable = find_type_unreachable_relations(settings) - pointless
+    for p, a in sorted(unreachable):
+        logger.info(f'Type-unreachable relation: {p}/{a}')
+    pointless |= unreachable
+    for p, a in pointless:
         settings.body_preds.remove((p, a))
 
     base_solver = clingo.Control(['-Wnone'], logger=lambda code, msg: None)

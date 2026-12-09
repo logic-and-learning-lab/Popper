@@ -774,5 +774,5 @@ only_once(P,A):-
 
 :- prop(ab_ba,(P,P)), body_literal(Rule,P,_,(A,B)), A>B.
 :- prop(abc_acb,(P,P)), body_literal(Rule,P,_,(A,B,C)), B>C.
-:- prop(abc_bac,P), body_literal(Rule,P,_,(A,B,C)), A>B.
-:- prop(abc_cba,P), body_literal(Rule,P,_,(A,B,C)), A>B.
+:- prop(abc_bac,(P,P)), body_literal(Rule,P,_,(A,B,C)), A>B.
+:- prop(abc_cba,(P,P)), body_literal(Rule,P,_,(A,B,C)), A>C.
