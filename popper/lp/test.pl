@@ -100,6 +100,14 @@ pos_succeeds_k(RuleStr, K) :-
     term_string((Head :- Body), RuleStr),
     succeeds_k_times(pos_index(_ID, Head), Body, K).
 
+assert_clauses(ClausesStr) :-
+    setup_prog,
+    term_string(Clauses, ClausesStr),
+    forall(member(C, Clauses), assertz(C)).
+
+with_prog(ClausesStr, Goal) :-
+    setup_call_cleanup(assert_clauses(ClausesStr), Goal, cleanup_prog).
+
 % Wraps term_string+redundant_literal so the parsed list (with unbound vars)
 % never surfaces to Python as an output variable.
 redundant_literal_str(S) :-

@@ -3,7 +3,7 @@ from importlib import resources
 from janus_swi import query_once, consult
 from functools import cache, lru_cache
 from contextlib import contextmanager
-from . util import order_prog, prog_is_recursive, calc_rule_size, calc_prog_size, format_rule, Literal, mdl_score, order_rule, canonicalise_prog_hash
+from . util import order_prog, prog_is_recursive, rule_is_recursive, calc_rule_size, calc_prog_size, format_rule, Literal, mdl_score, order_rule, canonicalise, canonicalise_prog_hash, has_valid_directions
 from . bkcons import deduce_neg_example_recalls
 from bitarray import frozenbitarray
 from bitarray.util import ones, zeros
@@ -79,11 +79,11 @@ class Tester():
         exs_pl_path = self.settings.ex_file
         test_pl_path = str(resources.files(__package__).joinpath("lp/test.pl"))
 
-        if not settings.pi_enabled:
-            consult('prog', f':- dynamic {settings.head_literal.predicate}/{len(settings.head_literal.arguments)}.')
-
         # set by enable_tabling, once get_bk_cons has decided whether the BK is datalog
         self.tabled = False
+
+        if not settings.pi_enabled:
+            self._consult_head_hooks()
 
         # test_ex/1 is called once per example, so pick its definition once here:
         # a step limit only when recursion is enabled (recursive programs can loop)
@@ -160,7 +160,7 @@ class Tester():
                     else:
                         pos_covered = self._intern_pool.lookup(idx)
                     if need_neg:
-                        inconsistent = bool_query("inconsistent")
+                        inconsistent = query_once('inconsistent')['truth']
                         self.compact_prog_inconsistent[prog_hash] = int(inconsistent)
                     else:
                         inconsistent = bool(inc_cached)
@@ -299,12 +299,12 @@ class Tester():
             q = f'neg_index(_ID, {atom_str}), {body_str}'
             res = bool_query(q)
         else:
-            with self.using(prog):
-                res = bool_query("inconsistent")
+            res = self._query_prog(prog, 'inconsistent')['truth']
 
         self.compact_prog_inconsistent[prog_hash] = int(res)
         return res
 
+    @lru_cache(50_000)
     def is_body_sat(self, body):
         return bool_query(self.parse_body(body))
 
@@ -336,11 +336,34 @@ class Tester():
                 else:
                     return query_once('pos_succeeds_k(R, K)', {'R': f'{head_str}:-{ordered_body}', 'K': self.state.min_pos_coverage})['truth']
         else:
-            with self.using(prog):
-                if self.settings.noisy:
-                    return query_once('covers_at_least_k_pos(K)', {'K': calc_prog_size(prog) + 1})['truth']
-                else:
-                    return bool_query('sat')
+            if self.settings.noisy:
+                return self._query_prog(prog, 'covers_at_least_k_pos(K)', {'K': calc_prog_size(prog) + 1})['truth']
+            if not self.settings.pi_enabled:
+                res = self._sat_from_base_rules(prog)
+                if res is not None:
+                    return res
+            return self._query_prog(prog, 'sat')['truth']
+
+    def _sat_from_base_rules(self, prog):
+        """Decide whether a noiseless multi-rule program is SAT from its base rules alone
+
+        Return None if the base rules do not decide it
+        If a base rule is cached as covering a positive example then the program is SAT because adding rules never removes consequences
+        If no base rule body is satisfiable then the recursive rules derive nothing so the program is UNSAT
+        The body check queries each body with every variable unbound so it only runs on datalog BK
+        """
+        bases = [rule for rule in prog if not rule_is_recursive(rule)]
+        for base in bases:
+            idx = self.compact_pos_covered.get(canonicalise_prog_hash((base,), self.settings.max_vars), -1)
+            if idx >= 0 and self._intern_pool.lookup(idx).any():
+                return True
+        if self.settings.datalog and bases and all(
+            body and has_valid_directions((None, body), self.settings)
+            and not self.is_body_sat(canonicalise((None, body))[1])
+            for _, body in bases
+        ):
+            return False
+        return None
 
     # called by the allsat code
     # tries to determine whether literal is implied by body for the negative examples
@@ -403,8 +426,7 @@ class Tester():
             atom_str, body_str = self.parse_rule(rule)
             pos_covered = query_once('find_pos_covered(R, S)', {'R': f'{atom_str}:-{body_str}'})['S']
         else:
-            with self.using(prog):
-                pos_covered = query_once('pos_covered(S)')['S']
+            pos_covered = self._query_prog(prog, 'pos_covered(S)')['S']
 
         return self._store_pos_covered(prog_hash, pos_covered)
 
@@ -416,8 +438,7 @@ class Tester():
             atom_str, body_str = self.parse_rule(rule)
             neg_covered = query_once('find_neg_covered(R, S)', {'R': f'{atom_str}:-{body_str}'})['S'] if self.num_neg > 0 else []
         else:
-            with self.using(prog):
-                neg_covered = query_once('neg_covered(S2)')['S2']
+            neg_covered = self._query_prog(prog, 'neg_covered(S)')['S']
         
         if not neg_covered:
             return self.empty_neg_covered
@@ -427,9 +448,54 @@ class Tester():
     def has_redundant_literal(self, prog):
         return any(rule_has_redundant_literal(rule) for rule in prog)
 
+    def _consult_head_hooks(self):
+        head_pred = self.settings.head_literal.predicate
+        head_arity = len(self.settings.head_literal.arguments)
+        head_args = ','.join(['_'] * head_arity)
+        if self.tabled:
+            consult(
+                'prog',
+                f':- table {head_pred}/{head_arity} as dynamic.\n'
+                f'setup_prog :- abolish_all_tables.\n'
+                f'cleanup_prog :- abolish_all_tables, retractall({head_pred}({head_args})).'
+            )
+        else:
+            consult(
+                'prog',
+                f':- dynamic {head_pred}/{head_arity}.\n'
+                f'setup_prog.\n'
+                f'cleanup_prog :- retractall({head_pred}({head_args})).'
+            )
+
+    def _query_prog(self, prog, goal, args=None):
+        """Run goal once with prog loaded; returns query_once's result dict."""
+        if self.settings.pi_enabled:
+            with self.using(prog):
+                return query_once(goal, args) if args else query_once(goal)
+        params = {'Prog': self._format_clauses_list(prog)}
+        if args:
+            params.update(args)
+        return query_once(f'with_prog(Prog, ({goal}))', params)
+
+    def _format_clauses_list(self, prog):
+        if self.settings.recursion_enabled:
+            prog = order_prog(prog)
+        clauses = []
+        for rule in prog:
+            atom_str, body_str = self.parse_rule(rule)
+            clauses.append(f'({atom_str}:-{body_str})' if body_str else atom_str)
+        return f"[{','.join(clauses)}]"
+
     @contextmanager
     def using(self, prog):
         """Load prog into Prolog for the duration of the block. Not re-entrant."""
+        if not self.settings.pi_enabled:
+            try:
+                query_once('assert_clauses(S)', {'S': self._format_clauses_list(prog)})
+                yield
+            finally:
+                query_once('cleanup_prog')
+            return
 
         str_prog = [':- style_check(-singleton)']
 
@@ -444,24 +510,14 @@ class Tester():
             str_prog.append(x)
             current_clauses.add((head.predicate, len(head.arguments)))
 
-        if self.settings.pi_enabled:
-            for p, a in current_clauses:
-                str_prog.append(f':- dynamic {p}/{a}')
-
-        if self.tabled:
-            # the table directives must precede the clauses
-            str_prog[1:1] = [f':- table {p}/{a}' for p, a in current_clauses]
+        for p, a in current_clauses:
+            str_prog.append(f':- dynamic {p}/{a}')
 
         str_prog = '.\n'.join(str_prog) +'.'
         consult('prog', str_prog)
         try:
             yield
         finally:
-            if self.tabled:
-                # no answers or tabling declarations may carry over to the next program
-                query_once('abolish_all_tables')
-                for predicate, arity in current_clauses:
-                    query_once(f'untable({predicate}/{arity})')
             for predicate, arity in current_clauses:
                 args = ','.join(['_'] * arity)
                 query_once(f"retractall({predicate}({args}))")
@@ -476,6 +532,7 @@ class Tester():
         if not (settings.recursion_enabled and settings.datalog) or settings.pi_enabled:
             return
         self.tabled = True
+        self._consult_head_hooks()
         consult('test_ex', 'test_ex(X) :- call(X), !.')
 
     def reduce_inconsistent(self, program):
