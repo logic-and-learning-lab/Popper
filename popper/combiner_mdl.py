@@ -22,36 +22,39 @@ POS_EXAMPLE_WEIGHT = 1
 NEG_EXAMPLE_WEIGHT = 1
 
 class SetCoverProgressPrinter(cp_model.CpSolverSolutionCallback):
-    def __init__(self, rule_vars, fn_vars, fp_vars, num_pos, num_neg,
-                 ruleid_to_rule, ruleid_to_size, settings, state):
+    def __init__(self, rule_vars, num_pos, num_neg,
+                 ruleid_to_rule, ruleid_to_size, ruleid_to_pos, ruleid_to_neg,
+                 settings, state):
         cp_model.CpSolverSolutionCallback.__init__(self)
         self.rule_vars = rule_vars
-        self.fn_vars = fn_vars
-        self.fp_vars = fp_vars
         self.num_pos = num_pos
         self.num_neg = num_neg
         self.ruleid_to_rule = ruleid_to_rule
         self.ruleid_to_size = ruleid_to_size # Needed for size calculation
+        self.ruleid_to_pos = ruleid_to_pos
+        self.ruleid_to_neg = ruleid_to_neg
         self.settings = settings
         self.state = state
 
     def on_solution_callback(self):
-        # 1. Calculate Complexity (Size) directly from variables
-        # We sum the size of every rule where the Boolean variable is True
-        current_hypothesis_size = sum(
-            self.ruleid_to_size[k]
-            for k, var in self.rule_vars.items()
-            if self.Value(var)
-        )
+        selected = [k for k, var in self.rule_vars.items() if self.Value(var)]
 
-        # 2. Extract Error Counts
-        fn_count = sum(self.Value(fn) for fn in self.fn_vars)
-        fp_count = sum(self.Value(fp) for fp in self.fp_vars)
-        tp_count = self.num_pos - fn_count
+        # 1. Calculate Complexity (Size) directly from selected rules
+        current_hypothesis_size = sum(self.ruleid_to_size[k] for k in selected)
+
+        # 2. Compute exact coverage from rule bitarrays (fn_vars/fp_vars are one-sided)
+        pos_covered = zeros(self.num_pos)
+        neg_covered = zeros(self.num_neg)
+        for k in selected:
+            pos_covered |= self.ruleid_to_pos[k]
+            neg_covered |= self.ruleid_to_neg[k]
+        tp_count = pos_covered.count(1)
+        fp_count = neg_covered.count(1)
+        fn_count = self.num_pos - tp_count
         tn_count = self.num_neg - fp_count
 
-        # 4. Reconstruct Hypothesis
-        hypothesis = [self.ruleid_to_rule[k] for k, var in self.rule_vars.items() if self.Value(var)]
+        # 3. Reconstruct Hypothesis
+        hypothesis = [self.ruleid_to_rule[k] for k in selected]
 
         update_best_hypothesis(
             self.settings,
@@ -473,7 +476,7 @@ class CombinerMDL:
         if time_left <= 0:
             return False
 
-        model, rule_vars, fn_vars, fp_vars, ruleid_to_rule, ruleid_to_size, total_mdl_expr = self._build_mdl_model()
+        model, rule_vars, ruleid_to_rule, ruleid_to_size, ruleid_to_pos, ruleid_to_neg, total_mdl_expr = self._build_mdl_model()
 
         mdl_limit = self.state.best_hypothesis_mdl if self.state.best_hypothesis_mdl else float('inf')
         if mdl_limit != float('inf'):
@@ -495,12 +498,12 @@ class CombinerMDL:
 
         printer = SetCoverProgressPrinter(
             rule_vars=rule_vars,
-            fn_vars=fn_vars,
-            fp_vars=fp_vars,
             num_pos=self.tester.num_pos,
             num_neg=self.tester.num_neg,
             ruleid_to_rule=ruleid_to_rule,
             ruleid_to_size=ruleid_to_size,
+            ruleid_to_pos=ruleid_to_pos,
+            ruleid_to_neg=ruleid_to_neg,
             settings=self.settings,
             state=self.state,
         )
@@ -520,18 +523,24 @@ class CombinerMDL:
 
         ruleid_to_rule = {}
         ruleid_to_size = {}
+        ruleid_to_pos = {}
+        ruleid_to_neg = {}
         rules_covering_pos = [[] for _ in range(num_pos)]
         rules_covering_neg = [[] for _ in range(num_neg)]
 
         for k, prog_hash in enumerate(self.saved_progs, start=1):
             prog = self.prog_lookup[prog_hash]
             rule = next(iter(prog))
+            pos_cov = self.coverage_pos[prog_hash]
+            neg_cov = self.coverage_neg[prog_hash]
             ruleid_to_rule[k] = rule
             ruleid_to_size[k] = calc_rule_size(rule)
+            ruleid_to_pos[k] = pos_cov
+            ruleid_to_neg[k] = neg_cov
 
-            for ex in self.coverage_pos[prog_hash].search(1):
+            for ex in pos_cov.search(1):
                 rules_covering_pos[ex].append(k)
-            for ex in self.coverage_neg[prog_hash].search(1):
+            for ex in neg_cov.search(1):
                 rules_covering_neg[ex].append(k)
 
         model = cp_model.CpModel()
@@ -555,7 +564,7 @@ class CombinerMDL:
         )
         total_mdl_expr = cp_model.LinearExpr.Sum(objective_terms)
 
-        return model, rule_vars, fn_vars, fp_vars, ruleid_to_rule, ruleid_to_size, total_mdl_expr
+        return model, rule_vars, ruleid_to_rule, ruleid_to_size, ruleid_to_pos, ruleid_to_neg, total_mdl_expr
 
     def find_combination(self):
         encoding = []
