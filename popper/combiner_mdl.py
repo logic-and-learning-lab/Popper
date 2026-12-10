@@ -7,6 +7,7 @@
 # Learning MDL Logic Programs from Noisy Data. AAAI 2024: 10553-10561
 
 import heapq
+from operator import itemgetter
 import time
 from . import maxsat
 from ortools.sat.python import cp_model
@@ -97,6 +98,15 @@ class CombinerMDL:
         self._p1_witnesses = None
         self._p1_version = (-1, -1)
 
+        # Buckets for best_pool_spec_bound: noisy rules (fp > 0) indexed by
+        # base = size + fp <= max_body + 1, lazily sorted descending by tp
+        self._spec_max_base = settings.max_body + 1
+        self._spec_sorted = [[] for _ in range(self._spec_max_base + 1)]
+        self._spec_buf = [[] for _ in range(self._spec_max_base + 1)]
+        self._spec_dirty_removals = [0] * (self._spec_max_base + 1)
+        self._ss_version = -1
+        self._ss_buckets = []
+
     def add_prog(self, prog, prog_size, test_result):
         if self.decide_whether_to_combine(prog, prog_size, test_result):
             state = self.state
@@ -117,8 +127,42 @@ class CombinerMDL:
 
         self.state.success_sets_noise.discard((k_pos, k_neg))
 
-        del self.scores[prog_hash]
+        size, _tp, fp = self.scores.pop(prog_hash)
         del self.prog_lookup[prog_hash]
+
+        if fp > 0:
+            base = size + fp
+            if base <= self._spec_max_base:
+                self._spec_dirty_removals[base] += 1
+
+    def _flush_spec_bucket(self, base):
+        buf = self._spec_buf[base]
+        sorted_list = self._spec_sorted[base]
+        if self._spec_dirty_removals[base]:
+            scores = self.scores
+            sorted_list = [e for e in sorted_list if e[2] in scores]
+            if buf:
+                buf = [e for e in buf if e[2] in scores]
+            self._spec_dirty_removals[base] = 0
+        if buf:
+            sorted_list.extend(buf)
+            sorted_list.sort(key=itemgetter(0), reverse=True)
+            self._spec_buf[base] = []
+        self._spec_sorted[base] = sorted_list
+
+    def _get_ss_buckets(self):
+        if self.state.success_sets_version != self._ss_version:
+            max_base = self._spec_max_base
+            buckets = [[] for _ in range(max_base + 1)]
+            for known_pos, known_size in self.state.success_sets.items():
+                if known_size <= max_base:
+                    buckets[known_size].append((known_pos.count(1), known_pos))
+            for bucket in buckets:
+                if len(bucket) > 1:
+                    bucket.sort(key=itemgetter(0), reverse=True)
+            self._ss_buckets = buckets
+            self._ss_version = self.state.success_sets_version
+        return self._ss_buckets
 
     # Returns the smallest size from which every specialisation of a new rule r can be pruned, given that r covers pos_covered (tp positives)
     # current_bound is the bound we already have for r and max_rule_size is the largest size a rule can have
@@ -131,28 +175,80 @@ class CombinerMDL:
     # The swap may replace a perfect r' with an imperfect w of equal MDL, which is fine because we only need one optimal hypothesis
     def best_pool_spec_bound(self, pos_covered, tp, current_bound, max_rule_size):
         # A bound above max_rule_size prunes nothing, so we only look for bounds up to max_rule_size
-        best_bound = min(current_bound, max_rule_size + 1)
+        best_bound = current_bound if current_bound < max_rule_size + 1 else max_rule_size + 1
+        max_b = best_bound - 1
+        if max_b > self._spec_max_base:
+            max_b = self._spec_max_base
+
         # A clean rule covers no negatives, so its bound is its size plus the positives of r it misses
-        for known_pos, known_size in self.state.success_sets.items():
-            if known_size >= best_bound:
-                continue
-            bound = known_size + tp - count_and(pos_covered, known_pos)
-            if bound < best_bound:
-                best_bound = bound
-        for pool in (self.saved_progs, self.to_combine):
-            for h in pool:
-                known_size, known_tp, known_fp = self.scores[h]
-                # A clean rule is already checked through success_sets with the same positives and no larger size
-                if known_fp == 0:
-                    continue
-                # w covers known_tp positives, so it misses at least tp - known_tp of the positives of r
-                fewest_missed = tp - known_tp if tp > known_tp else 0
-                # Skip w without counting the positives it misses if even the fewest possible misses cannot beat the best bound
-                if known_size + known_fp + fewest_missed >= best_bound:
-                    continue
-                bound = known_size + known_fp + tp - count_and(pos_covered, self.coverage_pos[h])
-                if bound < best_bound:
-                    best_bound = bound
+        if self.state.success_sets:
+            ss_buckets = self._get_ss_buckets()
+            base = 1
+            while base < best_bound and base <= max_b:
+                bucket = ss_buckets[base]
+                if bucket:
+                    min_tp = tp - (best_bound - base) + 1
+                    for known_tp, known_pos in bucket:
+                        if known_tp < min_tp:
+                            break
+                        bound = base + tp - count_and(pos_covered, known_pos)
+                        if bound < best_bound:
+                            best_bound = bound
+                            min_tp = tp - (best_bound - base) + 1
+                base += 1
+
+        # Noisy pool rules with base = known_size + known_fp < best_bound (clean rules are already checked above)
+        spec_sorted = self._spec_sorted
+        spec_buf = self._spec_buf
+        spec_dirty = self._spec_dirty_removals
+        scores = self.scores
+
+        base = 1
+        while base < best_bound and base <= max_b:
+            buf = spec_buf[base]
+            dirty = spec_dirty[base]
+            if len(buf) >= 64 or (dirty >= 64 and dirty * 2 >= len(spec_sorted[base]) + len(buf)):
+                self._flush_spec_bucket(base)
+                buf = spec_buf[base]
+                dirty = spec_dirty[base]
+
+            min_tp = tp - (best_bound - base) + 1
+            if dirty:
+                for known_tp, known_pos, h in spec_sorted[base]:
+                    if known_tp < min_tp:
+                        break
+                    if h not in scores:
+                        continue
+                    bound = base + tp - count_and(pos_covered, known_pos)
+                    if bound < best_bound:
+                        best_bound = bound
+                        min_tp = tp - (best_bound - base) + 1
+                if buf:
+                    for known_tp, known_pos, h in buf:
+                        if known_tp < min_tp or h not in scores:
+                            continue
+                        bound = base + tp - count_and(pos_covered, known_pos)
+                        if bound < best_bound:
+                            best_bound = bound
+                            min_tp = tp - (best_bound - base) + 1
+            else:
+                for known_tp, known_pos, _ in spec_sorted[base]:
+                    if known_tp < min_tp:
+                        break
+                    bound = base + tp - count_and(pos_covered, known_pos)
+                    if bound < best_bound:
+                        best_bound = bound
+                        min_tp = tp - (best_bound - base) + 1
+                if buf:
+                    for known_tp, known_pos, _ in buf:
+                        if known_tp < min_tp:
+                            continue
+                        bound = base + tp - count_and(pos_covered, known_pos)
+                        if bound < best_bound:
+                            best_bound = bound
+                            min_tp = tp - (best_bound - base) + 1
+            base += 1
+
         # Nothing gave a usable bound, so return the bound we were given
         if best_bound > max_rule_size:
             return current_bound
@@ -227,6 +323,10 @@ class CombinerMDL:
             if pos_covered not in self.state.success_sets or prog_size < self.state.success_sets[pos_covered]:
                 self.state.success_sets[pos_covered] = prog_size
                 self.state.success_sets_version += 1
+        else:
+            base = prog_size + fp
+            if base <= self._spec_max_base:
+                self._spec_buf[base].append((tp, pos_covered, k))
 
         return True
 
