@@ -14,7 +14,7 @@ from pysat.formula import IDPool
 from . import stats
 from . import logger
 from bitarray import bitarray
-from bitarray.util import zeros, count_and, any_and
+from bitarray.util import zeros, ones, count_and, any_and
 from . util import prog_is_recursive, prog_has_invention, calc_prog_size, reduce_prog, calc_rule_size
 from . state import update_best_hypothesis
 
@@ -292,7 +292,7 @@ class CombinerMDL:
                 rules_covering[p].append(prog_hash)
 
         # greedily pack groups, starting with the positives that the fewest rules cover
-        used_neg = zeros(num_neg)
+        unused_neg = ones(num_neg)
         budget = {prog_hash: self.scores[prog_hash][0] for prog_hash in xs}
         neg_group = {}
         r0_groups = {}
@@ -305,7 +305,7 @@ class CombinerMDL:
                 neg = self.coverage_neg[prog_hash]
                 if any_and(neg, chosen):
                     continue
-                i = (neg & ~used_neg).find(1)
+                i = (neg & unused_neg).find(1)
                 if i >= 0:
                     chosen[i] = 1
                 elif budget[prog_hash] > 0:
@@ -317,8 +317,8 @@ class CombinerMDL:
                 continue
             g = len(group_has_r0)
             group_has_r0.append(bool(r0))
-            used_neg |= chosen
             for n in chosen.search(1):
+                unused_neg[n] = 0
                 neg_group[n] = g
             for prog_hash in r0:
                 budget[prog_hash] -= 1
