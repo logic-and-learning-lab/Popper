@@ -181,22 +181,23 @@ class CombinerMDL:
         ignore_this_prog = (pos_covered, neg_covered) in self.state.success_sets_noise
 
         if not ignore_this_prog:
+            coverage_neg = self.coverage_neg
+            scores = self.scores
             for old_prog, old_pos in self.coverage_pos.items():
-                old_neg = self.coverage_neg[old_prog]
-                size1, tp1, fp1 = self.scores[old_prog]
+                size1, tp1, fp1 = scores[old_prog]
 
-                if size1 + max(0, tp - tp1) + max(0, fp1 - fp) <= prog_size:
-                    lost_pos_new = count_and(pos_covered, ~old_pos)
+                if size1 + (tp - tp1 if tp > tp1 else 0) + (fp1 - fp if fp1 > fp else 0) <= prog_size:
+                    lost_pos_new = tp - count_and(pos_covered, old_pos)
                     if size1 + lost_pos_new <= prog_size:
-                        added_neg_old = count_and(old_neg, ~neg_covered)
+                        added_neg_old = fp1 - count_and(coverage_neg[old_prog], neg_covered)
                         if size1 + lost_pos_new + added_neg_old <= prog_size:
                             ignore_this_prog = True
                             break
 
-                if prog_size + max(0, tp1 - tp) + max(0, fp - fp1) <= size1:
-                    lost_pos_old = count_and(old_pos, ~pos_covered)
+                if prog_size + (tp1 - tp if tp1 > tp else 0) + (fp - fp1 if fp > fp1 else 0) <= size1:
+                    lost_pos_old = tp1 - count_and(old_pos, pos_covered)
                     if prog_size + lost_pos_old <= size1:
-                        added_neg_new = count_and(neg_covered, ~old_neg)
+                        added_neg_new = fp - count_and(neg_covered, coverage_neg[old_prog])
                         if prog_size + lost_pos_old + added_neg_new <= size1:
                             local_delete.add(old_prog)
 
