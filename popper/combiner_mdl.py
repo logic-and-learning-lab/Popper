@@ -590,15 +590,13 @@ class CombinerMDL:
             pos_covered = self.coverage_pos[prog_hash]
             neg_covered = self.coverage_neg[prog_hash]
 
-            for ex, x in enumerate(pos_covered):
-                if x == 1:
-                    # AC: REALLY REALLY HACKY
-                    # WE NEED TO +1 BECAUSE OF POS_INDEX BELOW
-                    programs_covering_pos_example[ex].append(program_count)
+            for ex in pos_covered.search(1):
+                # AC: REALLY REALLY HACKY
+                # WE NEED TO +1 BECAUSE OF POS_INDEX BELOW
+                programs_covering_pos_example[ex].append(program_count)
 
-            for ex, x in enumerate(neg_covered):
-                if x == 1:
-                    programs_covering_neg_example[ex].append(program_count)
+            for ex in neg_covered.search(1):
+                programs_covering_neg_example[ex].append(program_count)
 
             rule_vars = []
             for rule in prog:
