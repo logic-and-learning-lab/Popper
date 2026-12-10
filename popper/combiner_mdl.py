@@ -299,20 +299,31 @@ class CombinerMDL:
 
         return True
 
+    # Remove rule r if num_uncovered + size(r) + fp(r) + min_sz >= best MDL, where num_uncovered is the number of positive examples no pool rule covers
+    # For instance, with best MDL 128, num_uncovered 90, and min_sz 2, a rule of size 5 with 32 false positives costs at least 129, so we remove it
+    # Repeat until nothing changes, because removing rules can increase num_uncovered and min_sz
     def filter_combine_programs(self, to_combine_set):
         xs = self.saved_progs | to_combine_set
-        min_sz = min(self.scores[prog][0] for prog in xs)
-        must_beat = self.state.best_hypothesis_mdl - min_sz
+        while xs:
+            covered = zeros(self.tester.num_pos)
+            for prog_hash in xs:
+                covered |= self.coverage_pos[prog_hash]
+            num_uncovered = self.tester.num_pos - covered.count(1)
+            min_sz = min(self.scores[prog_hash][0] for prog_hash in xs)
+            must_beat = self.state.best_hypothesis_mdl - min_sz - num_uncovered
 
-        to_delete = set()
-        for prog_hash in xs:
-            size, tp, fp = self.scores[prog_hash]
-            if fp + size >= must_beat:
-                to_delete.add(prog_hash)
-                continue
+            to_delete = set()
+            for prog_hash in xs:
+                size, _, fp = self.scores[prog_hash]
+                if fp + size >= must_beat:
+                    to_delete.add(prog_hash)
 
-        for prog_hash in to_delete:
-            self._remove_prog(prog_hash)
+            if not to_delete:
+                break
+
+            for prog_hash in to_delete:
+                self._remove_prog(prog_hash)
+            xs -= to_delete
 
     def add_inconsistent(self, prog):
         self.inconsistent.add(prog)
