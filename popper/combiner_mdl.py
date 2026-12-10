@@ -6,14 +6,16 @@
 # Céline Hocquette, Andreas Niskanen, Matti Järvisalo, Andrew Cropper:
 # Learning MDL Logic Programs from Noisy Data. AAAI 2024: 10553-10561
 
+import heapq
 import time
 from . import maxsat
 from ortools.sat.python import cp_model
 from pysat.formula import IDPool
 from . import stats
 from . import logger
+from bitarray import bitarray
 from bitarray.util import zeros, count_and, any_and
-from . util import prog_is_recursive, prog_has_invention, calc_prog_size, format_prog, reduce_prog, calc_rule_size, print_incomplete_solution
+from . util import prog_is_recursive, prog_has_invention, calc_prog_size, reduce_prog, calc_rule_size, print_incomplete_solution
 from . state import update_best_hypothesis
 
 POS_EXAMPLE_WEIGHT = 1
@@ -118,12 +120,10 @@ class CombinerMDL:
         # maps hypothesis_hash:int -> hypothesis
         self.prog_lookup = {}
 
-        # dunno
+        # maps hypothesis_hash:int -> (size, tp, fp)
         self.scores = {}
 
         # stores hypothesis hashes that can be added to the combiner
-        # @AC, why this and prog_lookup?
-        # prog_lookup.keys() == self.saved_progs?
         self.saved_progs = set()
 
         # temp store of hypothesis hashes until we need call combine
@@ -238,15 +238,6 @@ class CombinerMDL:
         pos_covered, neg_covered = test_result.pos_covered, test_result.neg_covered
         tp, fp = test_result.tp, test_result.fp
 
-        best_mdl = self.state.best_hypothesis_mdl if self.state.best_hypothesis_mdl else float('inf')
-        if (fp+ prog_size) >= best_mdl:
-            print(fp + prog_size, best_mdl, format_prog(prog))
-            assert(False)
-        # Removing a rule saves its size, but may remove none of its false
-        # positives: those can also be covered by other selected rules.
-        if tp <= prog_size:
-            assert(False)
-
         local_delete = set()
         slack = 1 if self.settings.all_opt else 0
 
@@ -299,42 +290,62 @@ class CombinerMDL:
 
         return True
 
-    # Apply Filter 1, then Filter 4, moving to the next filter only when the previous one removes nothing, and repeat until no filter removes a rule
+    # Before the last combine stage apply only Filter 0, because later rules can break the bounds of the other filters and a removed rule never returns
+    # At the last combine stage apply Filter 1 and then Filter 4 in rounds
+    # We stop when a round removes less than 1% of the pool, because later rounds then cost much more than they remove
     # Filters 2 and 3 are temporarily disabled because they are too slow on large pools
-    def filter_combine_programs(self, to_combine_set):
+    def filter_combine_programs(self, to_combine_set, last_combine_stage):
         xs = self.saved_progs | to_combine_set
+        if not last_combine_stage:
+            filters = [self._too_costly_rules_any_stage]
+        else:
+            filters = [self._too_costly_rules, self._conflict_group_rules]
+            # filters.append(self._droppable_rules)
+            # filters.append(self._dominated_rules)
         while xs:
-            to_delete = self._too_costly_rules(xs)
-            if not to_delete:
-                to_delete = self._conflict_group_rules(xs)
-            # if not to_delete:
-            #     neg_count, neg_inter = self._negative_coverage(xs)
-            #     to_delete = self._droppable_rules(xs, neg_count, neg_inter)
-            # if not to_delete:
-            #     to_delete = self._dominated_rules(xs, neg_count, neg_inter)
-            if not to_delete:
+            pool_size = len(xs)
+            for f in filters:
+                if not xs:
+                    break
+                to_delete = f(xs)
+                for prog_hash in to_delete:
+                    self._remove_prog(prog_hash)
+                xs -= to_delete
+            if pool_size - len(xs) < max(1, pool_size / 100):
                 break
-            for prog_hash in to_delete:
-                self._remove_prog(prog_hash)
-            xs -= to_delete
 
-    # Filter 1: remove rule r if num_uncovered + size(r) + fp(r) + min_sz >= best MDL, where num_uncovered is the number of positive examples no pool rule covers
-    # For instance, with best MDL 128, num_uncovered 90, and min_sz 2, a rule of size 5 with 32 false positives costs at least 129, so we remove it
+    # Filter 0: remove rule r if size(r) + fp(r) + min_sz >= best MDL, where min_sz is the smallest size of a pool rule
+    # The bound also holds for rules generated later, because Popper generates rules in increasing size, so a later partner of r has size at least min_sz
+    def _too_costly_rules_any_stage(self, xs):
+        min_sz = min(self.scores[prog_hash][0] for prog_hash in xs)
+        must_beat = self.state.best_hypothesis_mdl - min_sz
+        return {prog_hash for prog_hash in xs if self.scores[prog_hash][0] + self.scores[prog_hash][2] >= must_beat}
+
+    # Every single rule is scored as a hypothesis on its own, so a hypothesis with rule r that beats the best MDL has another rule, which we call its partner
+    # The partner of r has size at least min_sz(r), the smallest size of a pool rule other than r, which is infinite if r is the only pool rule
+    def _min_partner_sizes(self, xs):
+        sizes = heapq.nsmallest(2, (self.scores[prog_hash][0] for prog_hash in xs))
+        smallest = sizes[0]
+        second = sizes[1] if len(sizes) == 2 else float('inf')
+        return {prog_hash: second if self.scores[prog_hash][0] == smallest else smallest for prog_hash in xs}
+
+    # Filter 1: remove rule r if num_uncovered + size(r) + fp(r) + min_sz(r) >= best MDL, where num_uncovered is the number of positive examples no pool rule covers
+    # For instance, with best MDL 128, num_uncovered 90, and min_sz(r) 2, a rule of size 5 with 32 false positives costs at least 129, so we remove it
     def _too_costly_rules(self, xs):
         covered = zeros(self.tester.num_pos)
         for prog_hash in xs:
             covered |= self.coverage_pos[prog_hash]
         num_uncovered = self.tester.num_pos - covered.count(1)
-        min_sz = min(self.scores[prog_hash][0] for prog_hash in xs)
-        must_beat = self.state.best_hypothesis_mdl - min_sz - num_uncovered
-        return {prog_hash for prog_hash in xs if self.scores[prog_hash][0] + self.scores[prog_hash][2] >= must_beat}
+        min_sz = self._min_partner_sizes(xs)
+        must_beat = self.state.best_hypothesis_mdl - num_uncovered
+        return {prog_hash for prog_hash in xs if self.scores[prog_hash][0] + self.scores[prog_hash][2] + min_sz[prog_hash] >= must_beat}
 
     # Filter 4: a group is a positive p, negatives N, and rules R0, where every pool rule that covers p either covers a negative in N or is in R0
     # Any hypothesis then misses p, covers a negative in N, or pays one literal of a rule in R0, so each group forces a cost of at least 1
     # Groups share no examples and each rule r is in R0 of at most size(r) groups, so the costs of different groups never coincide
     # For instance, if only r1, r2, and r3 cover p1, only r1 and r2 cover n1, and only r3 covers n2, then (p1, {n1, n2}, {}) forces one error
     # If a rule r4 with no negatives also covers p1, then (p1, {n1, n2}, {r4}) forces one error or one literal of r4
-    # Remove rule r if size(r) + fp(r) + E(r) + max(min_sz, R(r)) >= best MDL, where E(r) and R(r) count the groups with empty and non-empty R0 that r does not touch
+    # Remove rule r if size(r) + fp(r) + E(r) + max(min_sz(r), R(r)) >= best MDL, where E(r) and R(r) count the groups with empty and non-empty R0 that r does not touch
     # A rule touches a group if it covers a negative in N or is in R0, and we use max because a partner rule may pay for the R0 groups with its own literals
     def _conflict_group_rules(self, xs):
         num_pos, num_neg = self.tester.num_pos, self.tester.num_neg
@@ -378,62 +389,98 @@ class CombinerMDL:
 
         num_r0 = sum(group_has_r0)
         num_plain = len(group_has_r0) - num_r0
-        min_sz = min(self.scores[prog_hash][0] for prog_hash in xs)
+        min_sz = self._min_partner_sizes(xs)
         best = self.state.best_hypothesis_mdl
         to_delete = set()
         for prog_hash in xs:
             size, _, fp = self.scores[prog_hash]
+            partner = min_sz[prog_hash]
             # touching groups only lowers the bound, so skip rules that cannot reach the best MDL even if they touch no group
-            if size + fp + num_plain + max(min_sz, num_r0) < best:
+            if size + fp + num_plain + max(partner, num_r0) < best:
                 continue
             touched = {neg_group[n] for n in self.coverage_neg[prog_hash].search(1) if n in neg_group}
             touched |= r0_groups.get(prog_hash, set())
             touched_r0 = sum(1 for g in touched if group_has_r0[g])
             plain = num_plain - (len(touched) - touched_r0)
             with_r0 = num_r0 - touched_r0
-            if size + fp + plain + max(min_sz, with_r0) >= best:
+            if size + fp + plain + max(partner, with_r0) >= best:
                 to_delete.add(prog_hash)
         return to_delete
 
     # For each negative example n, neg_count[n] is the number of pool rules that cover n, and neg_inter[n] is the positives that all of them cover
-    def _negative_coverage(self, xs):
+    # neg_inter[n] is None once it is empty, because an empty intersection stays empty and n then cancels nothing
+    # If needed is given, we only compute these for the negatives in needed
+    def _negative_coverage(self, xs, needed=None):
         neg_count, neg_inter = {}, {}
         for prog_hash in xs:
             pos = self.coverage_pos[prog_hash]
-            for n in self.coverage_neg[prog_hash].search(1):
-                if n in neg_count:
-                    neg_count[n] += 1
-                    neg_inter[n] = neg_inter[n] & pos
-                else:
+            neg = self.coverage_neg[prog_hash]
+            if needed is not None:
+                neg = neg & needed
+            for n in neg.search(1):
+                count = neg_count.get(n)
+                if count is None:
                     neg_count[n] = 1
                     neg_inter[n] = pos
+                    continue
+                neg_count[n] = count + 1
+                inter = neg_inter[n]
+                if inter is None:
+                    continue
+                # copy on the second hit, then intersect in place
+                if count == 1:
+                    inter = bitarray(inter)
+                inter &= pos
+                neg_inter[n] = inter if inter.any() else None
         return neg_count, neg_inter
 
     # A negative n of rule r cancels a positive p of r if every pool rule that covers n also covers p, because dropping r then either keeps p covered or uncovers n
     # The credit of r is the number of negatives only r covers plus a greedy matching of its other negatives to the eligible positives they cancel
-    def _credit(self, prog_hash, eligible, neg_count, neg_inter):
+    # If need is given, we stop as soon as the credit reaches need
+    def _credit(self, prog_hash, eligible, neg_count, neg_inter, need=None):
         credit = 0
         used = zeros(self.tester.num_pos)
         for n in self.coverage_neg[prog_hash].search(1):
             if neg_count[n] == 1:
                 credit += 1
-                continue
-            i = (neg_inter[n] & eligible & ~used).find(1)
-            if i >= 0:
+            else:
+                inter = neg_inter[n]
+                if inter is None:
+                    continue
+                i = (inter & eligible & ~used).find(1)
+                if i < 0:
+                    continue
                 used[i] = 1
                 credit += 1
+            if credit == need:
+                break
         return credit
 
     # Filter 3 is temporarily disabled in filter_combine_programs because it is too slow on large pools
     # Filter 3: remove rule r if tp(r) - credit(r) <= size(r), because dropping r from any hypothesis then never increases the MDL
     # For instance, r has size 4, covers positives p1 to p5 and negative n1, and the only other rule that covers n1 also covers p5, so n1 cancels p5 and 5 - 1 <= 4
-    def _droppable_rules(self, xs, neg_count, neg_inter):
+    def _droppable_rules(self, xs):
         to_delete = set()
+        candidates = []
+        needed = zeros(self.tester.num_neg)
         for prog_hash in xs:
             size, tp, fp = self.scores[prog_hash]
-            if fp == 0:
+            # the credit is at most fp, so a rule with tp - fp > size can never be removed
+            if fp == 0 or tp - fp > size:
                 continue
-            if tp - self._credit(prog_hash, self.coverage_pos[prog_hash], neg_count, neg_inter) <= size:
+            if tp <= size:
+                to_delete.add(prog_hash)
+                continue
+            candidates.append(prog_hash)
+            needed |= self.coverage_neg[prog_hash]
+        if not candidates:
+            return to_delete
+        # only the negatives of candidates matter, but we count every pool rule that covers them
+        neg_count, neg_inter = self._negative_coverage(xs, needed)
+        for prog_hash in candidates:
+            size, tp, _ = self.scores[prog_hash]
+            need = tp - size
+            if self._credit(prog_hash, self.coverage_pos[prog_hash], neg_count, neg_inter, need) >= need:
                 to_delete.add(prog_hash)
         return to_delete
 
@@ -444,7 +491,8 @@ class CombinerMDL:
     # Then missed is 1 (p6), extra is 0, and credit is at least 1 (n1), so 4 + 1 + 0 <= 4 + 1
     # Swapping r2 for r1 in any hypothesis costs at most 4 (r1) + 1 (p6) and saves at least 4 (r2) + 1 (n1), so the MDL never increases and we remove r2
     # A rule with credit 0 needs no check, because decide_whether_to_combine already compared it with every pool rule
-    def _dominated_rules(self, xs, neg_count, neg_inter):
+    def _dominated_rules(self, xs):
+        neg_count, neg_inter = self._negative_coverage(xs)
         by_size = sorted(xs, key=lambda prog_hash: self.scores[prog_hash][0])
         to_delete = set()
         for r2 in xs:
@@ -599,8 +647,6 @@ class CombinerMDL:
 
         return model, rule_vars, fn_vars, fp_vars, ruleid_to_rule, ruleid_to_size, total_mdl_expr
 
-    # OLD!
-    # NEEDS REFACTORING
     def find_combination(self):
         encoding = []
 
@@ -1001,7 +1047,7 @@ class CombinerMDL:
 
         # filter here rather than in combine() so the last combine stage, which
         # loop.py calls directly, also filters its batch
-        self.filter_combine_programs(self.to_combine)
+        self.filter_combine_programs(self.to_combine, last_combine_stage)
         self.saved_progs.update(self.to_combine)
         self.to_combine.clear()
         if not self.saved_progs:
@@ -1013,7 +1059,7 @@ class CombinerMDL:
                 return new_hyp_found
             # ILS may have lowered the best MDL, so filter again before the exact solve
             if new_hyp_found:
-                self.filter_combine_programs(set())
+                self.filter_combine_programs(set(), last_combine_stage)
             logger.info(f'Calling CP solver for final noisy combine stage with {len(self.saved_progs)} rules')
             # the CP solver updates the best hypothesis itself (via SetCoverProgressPrinter)
             if self.saved_progs and self.find_combination_norec_cp():
