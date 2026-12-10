@@ -308,6 +308,9 @@ class CombinerSize:
                     rulehash_to_id[rule_hash] = k
                     ruleid_to_rule[k] = rule
                     ruleid_to_size[k] = calc_rule_size(rule)
+                    # Track base rules for recursion constraints
+                    if not rule_is_recursive(rule):
+                        base_rules.append(k)
 
                 rule_id = rulehash_to_id[rule_hash]
 
@@ -316,11 +319,6 @@ class CombinerSize:
                     rule_var[rule_id] = vpool.id(('rule', rule_id))
 
                 rule_vars.append(rule_var[rule_id])
-
-                # Track base rules for recursion constraints
-                if not rule_is_recursive(rule):
-                    if rule_id not in base_rules:
-                        base_rules.append(rule_id)
 
             # Program clauses
             if len(rule_vars) == 1:

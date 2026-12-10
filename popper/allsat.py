@@ -2,56 +2,14 @@
 # allsay.py takes a rule and tries to identify literals implied by the other literals in the rule, e.g. in r = f(A):- int(A), even(A)  then even(A) implies int(A), so int(A) is redundant
 
 from popper.util import connected, has_valid_directions, canonicalise_prog_hash
-
-class BodyLiteralSeen:
-    """
-    A memory-optimised cache for tracking which literals have been checked
-    against specific rule bodies. Uses a bitmask approach to compress
-    the (body, literal) space. Bodies retain their original variable numbers
-    so the literal's relationship to the body is preserved.
-    """
-    __slots__ = (
-        'body_to_mask',
-        'literal_to_id'
-    )
-
-    def __init__(self):
-        self.body_to_mask = {}
-        self.literal_to_id = {}
-
-    def seen_or_add(self, body, literal) -> bool:
-        """
-        Checks if the (body, literal) pair has been seen.
-        If not, it records the pair and returns False.
-        If it has, it returns True.
-        """
-        # 1. Get or assign an integer ID to the literal
-        lit_id = self.literal_to_id.get(literal)
-        if lit_id is None:
-            lit_id = len(self.literal_to_id)
-            self.literal_to_id[literal] = lit_id
-
-        # 2. Calculate the bit mask for this literal
-        bit = 1 << lit_id
-
-        # 3. Retrieve the current bitmask for the body (default 0)
-        mask = self.body_to_mask.get(body, 0)
-
-        # 4. Check if the literal's bit is already set in the body's mask
-        if mask & bit:
-            return True
-
-        # 5. Not seen: update the mask by setting the literal's bit
-        self.body_to_mask[body] = mask | bit
-        return False
+from cykhash import Int64Set
 
 
 class AllSatCoreFinder:
     def __init__(self, settings, tester):
         self.settings = settings
         self.tester = tester
-        # self.seen_prog_hash = set()
-        self.seen_progs = BodyLiteralSeen()
+        self.seen_progs = Int64Set()
 
     def check_redundant_literal(self, prog):
         if len(prog) > 1:
@@ -99,8 +57,10 @@ class AllSatCoreFinder:
         if not set(literal.arguments).issubset(body_vars):
             return out
 
-        if self.seen_progs.seen_or_add(body, literal):
+        key = hash((body, literal))
+        if key in self.seen_progs:
             return out
+        self.seen_progs.add(key)
 
         if not connected(body | {literal}):
             for atom in body:

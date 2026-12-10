@@ -543,9 +543,10 @@ class CombinerMDL:
             rules = [rule_vars[k] for k in rules_covering_pos[i]]
             model.AddBoolOr(rules + [fn_vars[i]])
 
+        neg_rule_vars = {k: var.Not() for k, var in rule_vars.items()}
         for j in range(num_neg):
-            for r_var in [rule_vars[k] for k in rules_covering_neg[j]]:
-                model.AddImplication(r_var, fp_vars[j])
+            if rules_covering_neg[j]:
+                model.AddBoolAnd([neg_rule_vars[k] for k in rules_covering_neg[j]]).OnlyEnforceIf(fp_vars[j].Not())
 
         objective_terms = (
             [rule_vars[k] * ruleid_to_size[k] for k in range(1, N + 1)]
