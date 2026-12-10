@@ -514,9 +514,6 @@ def find_type_unreachable_relations(settings):
 
 def get_bk_cons(settings, tester):
     """Main function to gather all BK-derived constraints."""
-    with open(settings.bk_file) as f:
-        settings.bk_string = f.read()
-
     logger.info(f'Finding pointless rules')
     pointless = settings.pointless = tester.find_pointless_relations()
     for p, a in pointless:
@@ -531,7 +528,7 @@ def get_bk_cons(settings, tester):
 
     base_solver = clingo.Control(['-Wnone'], logger=lambda code, msg: None)
     try:
-        base_solver.add('base', [], settings.bk_string)
+        base_solver.load(str(settings.bk_file))
         base_solver.ground([('base', [])])
     except Exception:
         logger.info('Loading recalls FAILURE')
