@@ -11,7 +11,7 @@ from . import stats
 from . import logger
 from . state import update_best_hypothesis
 from bitarray.util import subset, any_and
-from . util import rule_is_recursive, prog_is_recursive, prog_has_invention, calc_prog_size, reduce_prog, calc_rule_size, print_incomplete_solution
+from . util import rule_is_recursive, prog_is_recursive, prog_has_invention, calc_prog_size, reduce_prog, calc_rule_size
 
 class SetCoverProgressPrinter(cp_model.CpSolverSolutionCallback):
     def __init__(self, rule_vars, num_pos, num_neg,
@@ -48,36 +48,6 @@ class SetCoverProgressPrinter(cp_model.CpSolverSolutionCallback):
             current_hypothesis_size,
             (tp_count, fn_count, tn_count, fp_count),
         )
-
-class AllOptPrinter(cp_model.CpSolverSolutionCallback):
-    def __init__(self, rule_vars, ruleid_to_rule, num_pos, num_neg, settings, state, covered_vars=None):
-        cp_model.CpSolverSolutionCallback.__init__(self)
-        self.rule_vars = rule_vars
-        self.ruleid_to_rule = ruleid_to_rule
-        self.num_pos=num_pos
-        self.num_neg=num_neg
-        self.settings = settings
-        self.best_hash = hash(frozenset(state.best_hypothesis))
-        self.covered_vars = covered_vars
-
-    def on_solution_callback(self):
-        hypothesis = frozenset([self.ruleid_to_rule[k] for k, var in self.rule_vars.items() if self.Value(var)])
-        current_hypothesis_size = calc_prog_size(hypothesis)
-
-        if hash(hypothesis) == self.best_hash:
-            return
-
-        if self.covered_vars is not None:
-            fn_count = sum(1 for cvar in self.covered_vars.values() if not self.Value(cvar))
-            tp_count = self.num_pos - fn_count
-        else:
-            fn_count = 0
-            tp_count = self.num_pos
-        fp_count = 0
-        tn_count = self.num_neg
-        print('OPTTTTTTT')
-
-        print_incomplete_solution(hypothesis, current_hypothesis_size, (tp_count, fn_count, tn_count, fp_count), self.settings, self.settings.noisy)
 
 class CombinerSize:
 
@@ -354,47 +324,6 @@ class CombinerSize:
         return best_prog, best_size
 
 
-    def _enumerate_all_optimal(self):
-        if not self.state.best_hypothesis_score:
-            assert False
-
-        hard_coverage = self.state.solution_found
-        cp_mod, rule_vars, ruleid_to_rule, ruleid_to_size, total_size_expr, covered_vars = \
-            self._build_set_cover_model(hard_coverage=hard_coverage)
-
-        optimal_size = self.state.best_hypothesis_size
-        if hard_coverage:
-            cp_mod.Add(total_size_expr == int(optimal_size))
-        else:
-            _, optimal_fn, _, _ = self.state.best_hypothesis_score
-            coverage_sum = sum(covered_vars[ex] for ex in range(self.tester.num_pos))
-            fn_expr = self.tester.num_pos - coverage_sum
-            cp_mod.Add(fn_expr == int(optimal_fn))
-            cp_mod.Add(total_size_expr == int(optimal_size))
-
-        solver = cp_model.CpSolver()
-        solver.parameters.num_search_workers = 1
-        solver.parameters.linearization_level = 2
-        solver.parameters.enumerate_all_solutions = True
-
-        printer = AllOptPrinter(
-            rule_vars=rule_vars,
-            ruleid_to_rule=ruleid_to_rule,
-            num_pos=self.tester.num_pos,
-            num_neg=self.tester.num_neg,
-            settings=self.settings,
-            state=self.state,
-            covered_vars=covered_vars if not hard_coverage else None,
-        )
-
-        status = solver.Solve(cp_mod, printer)
-
-        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            return [], False
-
-        best_prog = [ruleid_to_rule[k] for k, var in rule_vars.items() if solver.Value(var)]
-        return best_prog, optimal_size
-
     def _build_set_cover_model(self, hard_coverage=True, must_use=()):
         """Builds the CP-SAT model and returns it along with all the supporting data structures.
 
@@ -598,9 +527,6 @@ class CombinerSize:
                 if last_combine_stage:
                     logger.info(f'Calling CP solver for final combine stage with {len(self.saved_progs)} rules')
                 new_solution, cost = self.find_combination_norec_cp(last_combine_stage, new_progs)
-                if last_combine_stage and self.settings.all_opt:
-                    logger.info(f'Calling CP solver to find all optimal hypotheses')
-                    self._enumerate_all_optimal()
             else:
                 if last_combine_stage:
                     logger.info(f'Calling MaxSAT solver for final noiseless combine stage with {len(self.saved_progs)} rules')

@@ -93,7 +93,6 @@ class SubsumeChecker:
             # (and already adds >= 1 literal over new_prog), so bound checks can use search_depth directly.
             if (
                 not self.settings.joiner
-                and not self.settings.all_opt
                 and self.state.search_depth is not None
                 and new_prog_size < self.state.search_depth
             ):

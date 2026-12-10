@@ -13,7 +13,7 @@ from pysat.formula import IDPool
 from . import stats
 from . import logger
 from bitarray.util import subset, zeros, count_and, count_or
-from . util import prog_is_recursive, prog_has_invention, calc_prog_size, format_prog, reduce_prog, calc_rule_size, print_incomplete_solution
+from . util import prog_is_recursive, prog_has_invention, calc_prog_size, format_prog, reduce_prog, calc_rule_size
 from . state import update_best_hypothesis
 
 POS_EXAMPLE_WEIGHT = 1
@@ -61,48 +61,6 @@ class SetCoverProgressPrinter(cp_model.CpSolverSolutionCallback):
 
 
 
-class OptPrinter(cp_model.CpSolverSolutionCallback):
-    def __init__(self, rule_vars, fn_vars, fp_vars, num_pos, num_neg,
-                 ruleid_to_rule, ruleid_to_size, settings, state):
-        cp_model.CpSolverSolutionCallback.__init__(self)
-        self.rule_vars = rule_vars
-        self.fn_vars = fn_vars
-        self.fp_vars = fp_vars
-        self.num_pos = num_pos
-        self.num_neg = num_neg
-        self.ruleid_to_rule = ruleid_to_rule
-        self.ruleid_to_size = ruleid_to_size # Needed for size calculation
-        self.settings = settings
-        self.state = state
-        self.best_hash = hash(frozenset(state.best_hypothesis))
-
-    def on_solution_callback(self):
-   # 4. Reconstruct Hypothesis
-        hypothesis = frozenset([
-            self.ruleid_to_rule[k]
-            for k, var in self.rule_vars.items()
-            if self.Value(var)
-        ])
-
-        if hash(hypothesis) == self.best_hash:
-            return
-
-        # 1. Calculate Complexity (Size) directly from variables
-        # We sum the size of every rule where the Boolean variable is True
-        current_hypothesis_size = sum(
-            self.ruleid_to_size[k]
-            for k, var in self.rule_vars.items()
-            if self.Value(var)
-        )
-
-        # 2. Extract Error Counts
-        fn_count = sum(self.Value(fn) for fn in self.fn_vars)
-        fp_count = sum(self.Value(fp) for fp in self.fp_vars)
-        tp_count = self.num_pos - fn_count
-        tn_count = self.num_neg - fp_count
-
-        print_incomplete_solution(hypothesis, current_hypothesis_size, (tp_count, fn_count, tn_count, fp_count), self.settings, self.settings.noisy)
-
 class CombinerMDL:
 
     def __init__(self, settings, tester, state):
@@ -132,10 +90,6 @@ class CombinerMDL:
 
         self.inconsistent = set()
 
-        self._pool_version = 0
-        self._p1_witnesses = None
-        self._p1_version = (-1, -1)
-
         # self.load_solver()
 
     def add_prog(self, prog, prog_size, test_result):
@@ -146,7 +100,6 @@ class CombinerMDL:
             if state.min_size is None:
                 state.min_size = prog_size
             self.to_combine.add(hash(prog))
-            self._pool_version += 1
 
     def _remove_prog(self, prog_hash):
         if prog_hash in self.saved_progs:
@@ -161,65 +114,44 @@ class CombinerMDL:
 
         del self.scores[prog_hash]
         del self.prog_lookup[prog_hash]
-        self._pool_version += 1
 
-    # Builds a cached list of previously seen rules (clean rules from success_sets
-    # plus rules in the combiner pool) sorted by the best specialisation size bound
-    # they could ever give for a new rule r
-    #
-    # Idea: if we swap a specialisation r' of r for a pool rule w of size s0 with
-    # fp0 false positives that misses `missed` of r's positives, w's extra MDL cost
-    # is at most s0 + fp0 + missed (plus 1 when ties must be kept, i.e. fp0 > 0 or
-    # missed > 0 or all_opt). So any r' of size >= s0 + fp0 + missed (+1) cannot
-    # beat w and can be pruned
-    #
-    # Example:
-    #   pool rule w has size 3, fp 1, covers {e1, e2, e3}
-    #   new rule r covers {e1, e2, e3, e4} (so w misses 1 positive: e4)
-    #   bound = 3 + 1 + 1 + 1 = 6, so we prune specialisations of r of size >= 6
-    #
-    # `key` is the minimum possible bound for w (assuming missed = 0) so
-    # best_pool_spec_bound can stop scanning as soon as key >= best
-    def _get_p1_witnesses(self):
-        version = (self.state.success_sets_version, self._pool_version)
-        if self._p1_version != version:
-            all_opt = self.settings.all_opt
-            witnesses = []
-            seen_clean = set()
-            for pos0, s0 in self.state.success_sets.items():
-                seen_clean.add(pos0)
-                key = s0 + (1 if all_opt else 0)
-                witnesses.append((key, s0, 0, pos0.count(1), pos0))
-            for pool in (self.saved_progs, self.to_combine):
-                for h in pool:
-                    s0, tp0, fp0 = self.scores[h]
-                    pos0 = self.coverage_pos[h]
-                    if fp0 == 0 and pos0 in seen_clean:
-                        continue
-                    key = s0 + fp0 + (1 if (all_opt or fp0 > 0) else 0)
-                    witnesses.append((key, s0, fp0, tp0, pos0))
-            witnesses.sort(key=lambda x: x[0])
-            self._p1_witnesses = tuple(witnesses)
-            self._p1_version = version
-        return self._p1_witnesses
-
-    def best_pool_spec_bound(self, pos_covered, tp, max_bound, max_legal):
-        best = max_bound
-        all_opt = self.settings.all_opt
-        for key, s0, fp0, tp0, pos0 in self._get_p1_witnesses():
-            if key >= best:
-                break
-            if key > max_legal and best > max_legal:
-                break
-            min_missed = tp - tp0 if tp > tp0 else 0
-            if s0 + fp0 + min_missed + (1 if (all_opt or fp0 > 0 or min_missed > 0) else 0) >= best:
+    # Returns the smallest size from which every specialisation of a new rule r can be pruned, given that r covers pos_covered (tp positives)
+    # current_bound is the bound we already have for r and max_rule_size is the largest size a rule can have
+    # A known rule w is either a clean rule from success_sets or a rule in the pool
+    # Suppose r has a specialisation r' and w covers most of the positives of r
+    # Swapping r' for w adds at most size(w) + fp(w) + missed to the MDL, where missed is the number of positives of r that w does not cover
+    # The swap also removes at least size(r') from the MDL, so no r' of size at least size(w) + fp(w) + missed can beat w
+    # For instance, if w has size 3, covers 1 negative and covers {e1, e2, e3}, and r covers {e1, e2, e3, e4}, then w misses only e4
+    # So the bound is 3 + 1 + 1 = 5 and we prune every specialisation of r of size 5 or more
+    # The swap may replace a perfect r' with an imperfect w of equal MDL, which is fine because we only need one optimal hypothesis
+    def best_pool_spec_bound(self, pos_covered, tp, current_bound, max_rule_size):
+        # A bound above max_rule_size prunes nothing, so we only look for bounds up to max_rule_size
+        best_bound = min(current_bound, max_rule_size + 1)
+        # A clean rule covers no negatives, so its bound is its size plus the positives of r it misses
+        for known_pos, known_size in self.state.success_sets.items():
+            if known_size >= best_bound:
                 continue
-            missed = tp - count_and(pos_covered, pos0)
-            slack = 1 if (all_opt or fp0 > 0 or missed > 0) else 0
-            bound = s0 + fp0 + missed + slack
-            if bound < best:
-                best = bound
-        return best
+            bound = known_size + tp - count_and(pos_covered, known_pos)
+            if bound < best_bound:
+                best_bound = bound
+        for pool in (self.saved_progs, self.to_combine):
+            for h in pool:
+                known_size, known_tp, known_fp = self.scores[h]
+                # A clean rule is already checked through success_sets with the same positives and no larger size
+                if known_fp == 0:
+                    continue
+                # w covers known_tp positives, so it misses at least tp - known_tp of the positives of r
+                fewest_missed = tp - known_tp if tp > known_tp else 0
+                # Skip w without counting the positives it misses if even the fewest possible misses cannot beat the best bound
+                if known_size + known_fp + fewest_missed >= best_bound:
+                    continue
+                bound = known_size + known_fp + tp - count_and(pos_covered, self.coverage_pos[h])
+                if bound < best_bound:
+                    best_bound = bound
+        # Nothing gave a usable bound, so return the bound we were given
+        if best_bound > max_rule_size:
+            return current_bound
+        return best_bound
 
     def combine(self, size_change, last_combine_stage=False):        
         
@@ -295,7 +227,6 @@ class CombinerMDL:
             assert(False)
 
         local_delete = set()
-        slack = 1 if self.settings.all_opt else 0
 
         # check whether we have already seen a program that covers these positives and negatives
         ignore_this_prog = (pos_covered, neg_covered) in self.state.success_sets_noise
@@ -305,19 +236,19 @@ class CombinerMDL:
                 old_neg = self.coverage_neg[old_prog]
                 size1, tp1, fp1 = self.scores[old_prog]
 
-                if size1 + max(0, tp - tp1) + max(0, fp1 - fp) + slack <= prog_size:
+                if size1 + max(0, tp - tp1) + max(0, fp1 - fp) <= prog_size:
                     lost_pos_new = count_and(pos_covered, ~old_pos)
-                    if size1 + lost_pos_new + slack <= prog_size:
+                    if size1 + lost_pos_new <= prog_size:
                         added_neg_old = count_and(old_neg, ~neg_covered)
-                        if size1 + lost_pos_new + added_neg_old + slack <= prog_size:
+                        if size1 + lost_pos_new + added_neg_old <= prog_size:
                             ignore_this_prog = True
                             break
 
-                if prog_size + max(0, tp1 - tp) + max(0, fp - fp1) + slack <= size1:
+                if prog_size + max(0, tp1 - tp) + max(0, fp - fp1) <= size1:
                     lost_pos_old = count_and(old_pos, ~pos_covered)
-                    if prog_size + lost_pos_old + slack <= size1:
+                    if prog_size + lost_pos_old <= size1:
                         added_neg_new = count_and(neg_covered, ~old_neg)
-                        if prog_size + lost_pos_old + added_neg_new + slack <= size1:
+                        if prog_size + lost_pos_old + added_neg_new <= size1:
                             local_delete.add(old_prog)
 
         # Only delete old candidates if their replacement will be retained.
@@ -530,40 +461,6 @@ class CombinerMDL:
 
         best_prog = [ruleid_to_rule[k] for k, var in rule_vars.items() if solver.Value(var)]
         return best_prog, mdl
-
-
-    def _enumerate_all_optimal(self):
-        model, rule_vars, fn_vars, fp_vars, ruleid_to_rule, ruleid_to_size, total_mdl_expr = self._build_mdl_model()
-
-        optimal_mdl = self.state.best_hypothesis_mdl if self.state.best_hypothesis_mdl else float('inf')
-        if optimal_mdl == float('inf'):
-            assert(False)
-        model.Add(total_mdl_expr == int(optimal_mdl))
-
-        solver = cp_model.CpSolver()
-        solver.parameters.num_search_workers = 1
-        solver.parameters.linearization_level = 2
-        solver.parameters.enumerate_all_solutions = True
-
-        printer = OptPrinter(
-            rule_vars=rule_vars,
-            fn_vars=fn_vars,
-            fp_vars=fp_vars,
-            num_pos=self.tester.num_pos,
-            num_neg=self.tester.num_neg,
-            ruleid_to_rule=ruleid_to_rule,
-            ruleid_to_size=ruleid_to_size,
-            settings=self.settings,
-            state=self.state,
-        )
-
-        status = solver.Solve(model, printer)
-
-        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            return [], False
-
-        best_prog = [ruleid_to_rule[k] for k, var in rule_vars.items() if solver.Value(var)]
-        return best_prog, solver.ObjectiveValue()
 
 
     def _build_mdl_model(self):
@@ -890,9 +787,6 @@ class CombinerMDL:
                 if last_combine_stage:
                     logger.info(f'Calling CP solver for final noisy combine stage with {len(self.saved_progs)} rules')
                 new_solution, cost = self.find_combination_norec_cp(last_combine_stage)
-                if last_combine_stage and self.settings.all_opt:
-                    logger.info(f'Calling CP solver to find all optimal hypotheses')
-                    self._enumerate_all_optimal()
             else:
                 if last_combine_stage:
                     logger.info(f'Calling MaxSAT solver for final noisy combine stage with {len(self.saved_progs)} rules')
