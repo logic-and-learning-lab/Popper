@@ -41,9 +41,6 @@ class Generator:
         self.cached_handles = {}
         self.pruned_sizes = set()
 
-
-        self.debug = defaultdict(set)
-
         # handles for rules that are minimal and unsatisfiable
         self.bad_handles = set()
         # new rules added to the solver, such as: seen(id):- head_literal(...), body_literal(...)
@@ -273,28 +270,8 @@ class Generator:
             new_body = frozenset((True, pred, args) for pred, args in body)
             to_add.append((new_head, new_body))
 
-            if head_args[0] in self.debug:
-                print('wtf???')
-                print(head_args[0])
-                print('NEW', rule)
-                for x in self.debug[head_args[0]]:
-                    print('OLD', x)
-                assert(False)
-
-            # print(head_args[0])
-
             # ADD SEEN HANDLE
             self.seen_handles.add(head_args[0])
-
-        for rule in self.new_seen_rules:
-            # print(rule)
-            head, body = rule
-            head_pred, head_args = head
-            # new_head = (True, head_pred, head_args)
-            # new_body = frozenset((True, pred, args) for pred, args in body)
-            # to_add.append((new_head, new_body))
-            self.debug[head_args[0]].add(rule)
-
 
         with self.solver.backend() as backend:
             for head, body in to_add:
