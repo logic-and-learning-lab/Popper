@@ -9,6 +9,7 @@
 import heapq
 from operator import itemgetter
 import time
+import numpy as np
 from . import maxsat
 from ortools.sat.python import cp_model
 from pysat.formula import IDPool
@@ -21,6 +22,95 @@ from . state import update_best_hypothesis
 
 POS_EXAMPLE_WEIGHT = 1
 NEG_EXAMPLE_WEIGHT = 1
+_DOM_MAX_WORDS = 64
+
+
+class _DomBucket:
+    """Dense contiguous per-size pool arrays for vectorized dominance filtering."""
+    __slots__ = (
+        'n', 'cap', 'w_pos', 'w_neg',
+        'hashes', 'pos_bas', 'neg_bas',
+        'tp', 'fp', 'pos_words', 'neg_words',
+    )
+
+    def __init__(self, w_pos, w_neg, cap=64):
+        self.n = 0
+        self.cap = cap
+        self.w_pos = w_pos
+        self.w_neg = w_neg
+        self.hashes = []
+        self.pos_bas = []
+        self.neg_bas = []
+        self.tp = np.empty(cap, dtype=np.int32)
+        self.fp = np.empty(cap, dtype=np.int32)
+        self.pos_words = np.empty((w_pos, cap), dtype=np.uint64)
+        self.neg_words = np.empty((w_neg, cap), dtype=np.uint64)
+
+    def _grow(self):
+        new_cap = self.cap * 2
+        new_tp = np.empty(new_cap, dtype=np.int32)
+        new_tp[:self.n] = self.tp[:self.n]
+        self.tp = new_tp
+
+        new_fp = np.empty(new_cap, dtype=np.int32)
+        new_fp[:self.n] = self.fp[:self.n]
+        self.fp = new_fp
+
+        new_pw = np.empty((self.w_pos, new_cap), dtype=np.uint64)
+        new_pw[:, :self.n] = self.pos_words[:, :self.n]
+        self.pos_words = new_pw
+
+        new_nw = np.empty((self.w_neg, new_cap), dtype=np.uint64)
+        new_nw[:, :self.n] = self.neg_words[:, :self.n]
+        self.neg_words = new_nw
+
+        self.cap = new_cap
+
+    def add(self, prog_hash, tp, fp, pos_ba, neg_ba, pw, nw):
+        idx = self.n
+        if idx == self.cap:
+            self._grow()
+        self.hashes.append(prog_hash)
+        self.pos_bas.append(pos_ba)
+        self.neg_bas.append(neg_ba)
+        self.tp[idx] = tp
+        self.fp[idx] = fp
+        if self.w_pos:
+            self.pos_words[:, idx] = pw
+        if self.w_neg:
+            self.neg_words[:, idx] = nw
+        self.n = idx + 1
+        return idx
+
+    def remove_at(self, idx):
+        last = self.n - 1
+        moved_hash = None
+        if idx != last:
+            moved_hash = self.hashes[last]
+            self.hashes[idx] = moved_hash
+            self.pos_bas[idx] = self.pos_bas[last]
+            self.neg_bas[idx] = self.neg_bas[last]
+            self.tp[idx] = self.tp[last]
+            self.fp[idx] = self.fp[last]
+            if self.w_pos:
+                self.pos_words[:, idx] = self.pos_words[:, last]
+            if self.w_neg:
+                self.neg_words[:, idx] = self.neg_words[:, last]
+        self.hashes.pop()
+        self.pos_bas.pop()
+        self.neg_bas.pop()
+        self.n = last
+        return moved_hash
+
+
+def _bitarray_to_u64(ba, pad_bytes, w_limit):
+    raw = ba.tobytes()
+    if pad_bytes:
+        raw += pad_bytes
+    arr = np.frombuffer(raw, dtype=np.uint64)
+    if len(arr) > w_limit:
+        return arr[:w_limit]
+    return arr
 
 class SetCoverProgressPrinter(cp_model.CpSolverSolutionCallback):
     def __init__(self, rule_vars, num_pos, num_neg,
@@ -107,6 +197,16 @@ class CombinerMDL:
         self._ss_version = -1
         self._ss_buckets = []
 
+        # Dense per-size buckets for decide_whether_to_combine dominance checks
+        pos_bytes = (tester.num_pos + 7) // 8
+        neg_bytes = (tester.num_neg + 7) // 8
+        self._pos_pad = b'\x00' * ((-pos_bytes) % 8)
+        self._neg_pad = b'\x00' * ((-neg_bytes) % 8)
+        self._w_pos = min((pos_bytes + len(self._pos_pad)) // 8, _DOM_MAX_WORDS)
+        self._w_neg = min((neg_bytes + len(self._neg_pad)) // 8, _DOM_MAX_WORDS)
+        self._dom_buckets = {}
+        self._dom_loc = {}
+
     def add_prog(self, prog, prog_size, test_result):
         with stats.duration('add_prog'):
             if self.decide_whether_to_combine(prog, prog_size, test_result):
@@ -135,6 +235,13 @@ class CombinerMDL:
             base = size + fp
             if base <= self._spec_max_base:
                 self._spec_dirty_removals[base] += 1
+
+        loc = self._dom_loc.pop(prog_hash, None)
+        if loc is not None:
+            size1, idx = loc
+            moved = self._dom_buckets[size1].remove_at(idx)
+            if moved is not None:
+                self._dom_loc[moved] = (size1, idx)
 
     def _flush_spec_bucket(self, base):
         buf = self._spec_buf[base]
@@ -271,35 +378,141 @@ class CombinerMDL:
         
         return combine_result
 
+    def _dom_check(self, prog_size, pos_covered, neg_covered, tp, fp, pw, nw):
+        buckets = self._dom_buckets
+        if not buckets:
+            return False, []
+
+        best_wi = -1
+        p_w = np.uint64(0)
+        if self._w_pos:
+            best_wi = int(np.argmax(np.bitwise_count(pw)))
+            p_w = pw[best_wi]
+            if not p_w:
+                best_wi = -1
+
+        # Pass 1: check if an existing rule (size1 <= prog_size) dominates the new rule
+        for size1, bucket in buckets.items():
+            if size1 > prog_size or bucket.n == 0:
+                continue
+            n = bucket.n
+            slack = prog_size - size1
+            tp_a = bucket.tp[:n]
+            fp_a = bucket.fp[:n]
+
+            if slack == 0:
+                idx = np.flatnonzero((tp_a >= tp) & (fp_a <= fp))
+                if idx.size == 0:
+                    continue
+                if best_wi >= 0:
+                    idx = idx[(p_w & ~bucket.pos_words[best_wi, idx]) == 0]
+                    if idx.size == 0:
+                        continue
+                pos_bas = bucket.pos_bas
+                neg_bas = bucket.neg_bas
+                for i in idx.tolist():
+                    if count_and(pos_covered, pos_bas[i]) == tp:
+                        if count_and(neg_bas[i], neg_covered) == int(fp_a[i]):
+                            return True, []
+            else:
+                idx = np.flatnonzero((tp_a >= tp - slack) & (fp_a <= fp + slack))
+                if idx.size == 0:
+                    continue
+                dtp = tp - tp_a[idx]
+                np.maximum(dtp, 0, out=dtp)
+                dfp = fp_a[idx] - fp
+                np.maximum(dfp, 0, out=dfp)
+                keep = (dtp + dfp) <= slack
+                if not keep.any():
+                    continue
+                idx = idx[keep]
+                if best_wi >= 0:
+                    idx = idx[np.bitwise_count(p_w & ~bucket.pos_words[best_wi, idx]) <= slack]
+                    if idx.size == 0:
+                        continue
+                pos_bas = bucket.pos_bas
+                neg_bas = bucket.neg_bas
+                for i in idx.tolist():
+                    lost_pos_new = tp - count_and(pos_covered, pos_bas[i])
+                    if lost_pos_new <= slack:
+                        added_neg_old = int(fp_a[i]) - count_and(neg_bas[i], neg_covered)
+                        if lost_pos_new + added_neg_old <= slack:
+                            return True, []
+
+        # Pass 2: check if the new rule dominates existing rules (size1 >= prog_size)
+        local_delete = []
+        best_nwi = -1
+        n_w = np.uint64(0)
+        if fp > 0 and self._w_neg:
+            best_nwi = int(np.argmax(np.bitwise_count(nw)))
+            n_w = nw[best_nwi]
+            if not n_w:
+                best_nwi = -1
+
+        for size1, bucket in buckets.items():
+            if size1 < prog_size or bucket.n == 0:
+                continue
+            n = bucket.n
+            slack_b = size1 - prog_size
+            tp_a = bucket.tp[:n]
+            fp_a = bucket.fp[:n]
+
+            if slack_b == 0:
+                idx = np.flatnonzero((tp_a <= tp) & (fp_a >= fp))
+                if idx.size == 0:
+                    continue
+                if best_nwi >= 0:
+                    idx = idx[(n_w & ~bucket.neg_words[best_nwi, idx]) == 0]
+                    if idx.size == 0:
+                        continue
+                pos_bas = bucket.pos_bas
+                neg_bas = bucket.neg_bas
+                hashes = bucket.hashes
+                for i in idx.tolist():
+                    if count_and(pos_bas[i], pos_covered) == int(tp_a[i]):
+                        if count_and(neg_covered, neg_bas[i]) == fp:
+                            local_delete.append(hashes[i])
+            else:
+                idx = np.flatnonzero((tp_a <= tp + slack_b) & (fp_a >= fp - slack_b))
+                if idx.size == 0:
+                    continue
+                dtp = tp_a[idx] - tp
+                np.maximum(dtp, 0, out=dtp)
+                dfp = fp - fp_a[idx]
+                np.maximum(dfp, 0, out=dfp)
+                keep = (dtp + dfp) <= slack_b
+                if not keep.any():
+                    continue
+                idx = idx[keep]
+                if best_nwi >= 0:
+                    idx = idx[np.bitwise_count(n_w & ~bucket.neg_words[best_nwi, idx]) <= slack_b]
+                    if idx.size == 0:
+                        continue
+                pos_bas = bucket.pos_bas
+                neg_bas = bucket.neg_bas
+                hashes = bucket.hashes
+                for i in idx.tolist():
+                    lost_pos_old = int(tp_a[i]) - count_and(pos_bas[i], pos_covered)
+                    if lost_pos_old <= slack_b:
+                        added_neg_new = fp - count_and(neg_covered, neg_bas[i])
+                        if lost_pos_old + added_neg_new <= slack_b:
+                            local_delete.append(hashes[i])
+
+        return False, local_delete
+
     def decide_whether_to_combine(self, prog, prog_size, test_result):
         pos_covered, neg_covered = test_result.pos_covered, test_result.neg_covered
         tp, fp = test_result.tp, test_result.fp
-
-        local_delete = set()
 
         # check whether we have already seen a program that covers these positives and negatives
         ignore_this_prog = (pos_covered, neg_covered) in self.state.success_sets_noise
 
         if not ignore_this_prog:
-            coverage_neg = self.coverage_neg
-            scores = self.scores
-            for old_prog, old_pos in self.coverage_pos.items():
-                size1, tp1, fp1 = scores[old_prog]
-
-                if size1 + (tp - tp1 if tp > tp1 else 0) + (fp1 - fp if fp1 > fp else 0) <= prog_size:
-                    lost_pos_new = tp - count_and(pos_covered, old_pos)
-                    if size1 + lost_pos_new <= prog_size:
-                        added_neg_old = fp1 - count_and(coverage_neg[old_prog], neg_covered)
-                        if size1 + lost_pos_new + added_neg_old <= prog_size:
-                            ignore_this_prog = True
-                            break
-
-                if prog_size + (tp1 - tp if tp1 > tp else 0) + (fp - fp1 if fp > fp1 else 0) <= size1:
-                    lost_pos_old = tp1 - count_and(old_pos, pos_covered)
-                    if prog_size + lost_pos_old <= size1:
-                        added_neg_new = fp - count_and(neg_covered, coverage_neg[old_prog])
-                        if prog_size + lost_pos_old + added_neg_new <= size1:
-                            local_delete.add(old_prog)
+            pw = _bitarray_to_u64(pos_covered, self._pos_pad, self._w_pos) if self._w_pos else None
+            nw = _bitarray_to_u64(neg_covered, self._neg_pad, self._w_neg) if self._w_neg else None
+            ignore_this_prog, local_delete = self._dom_check(prog_size, pos_covered, neg_covered, tp, fp, pw, nw)
+        else:
+            local_delete = []
 
         # Only delete old candidates if their replacement will be retained.
         if ignore_this_prog:
@@ -319,6 +532,13 @@ class CombinerMDL:
         self.coverage_neg[k] = neg_covered
         self.scores[k] = (prog_size, tp, fp)
         self.prog_lookup[k] = prog
+
+        bucket = self._dom_buckets.get(prog_size)
+        if bucket is None:
+            bucket = _DomBucket(self._w_pos, self._w_neg)
+            self._dom_buckets[prog_size] = bucket
+        idx = bucket.add(k, tp, fp, pos_covered, neg_covered, pw, nw)
+        self._dom_loc[k] = (prog_size, idx)
 
         if fp == 0:
             if pos_covered not in self.state.success_sets or prog_size < self.state.success_sets[pos_covered]:
