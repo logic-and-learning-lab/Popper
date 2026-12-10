@@ -378,9 +378,9 @@ class Generator:
                 persist_cons.update(xs)
             elif con_type == REDUNDANCY_CONSTRAINT2:
                 if len(con_prog) == 1:
-                    xs = set(self.redundancy_constraint1(con_prog))
-                else:
-                    xs = set(self.build_specialisation_constraint3(con_prog))
+                    # always sent with REDUNDANCY_CONSTRAINT1, which adds the same nogoods
+                    continue
+                xs = set(self.build_specialisation_constraint3(con_prog))
                 new_cons.update(xs)
                 persist_cons.update(xs)
             elif con_type == TMP_ANDY:
