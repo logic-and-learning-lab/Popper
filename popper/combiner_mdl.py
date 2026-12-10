@@ -855,7 +855,7 @@ class CombinerMDL:
             pos_cov = self.coverage_pos[prog_hash]
             neg_cov = self.coverage_neg[prog_hash]
             ruleid_to_rule[k] = rule
-            ruleid_to_size[k] = calc_rule_size(rule)
+            ruleid_to_size[k] = self.scores[prog_hash][0]
             ruleid_to_pos[k] = pos_cov
             ruleid_to_neg[k] = neg_cov
 
