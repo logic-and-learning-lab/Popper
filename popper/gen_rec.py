@@ -116,7 +116,7 @@ class Generator:
 
         encoding = '\n'.join(encoding)
 
-        solver = clingo.Control(['-Wnone'])
+        solver = clingo.Control(['--trans-ext=no', '-Wnone'])
         NUM_OF_LITERALS = """
         %%% External atom for number of literals in the program %%%%%
         #external size_in_literals(n).
