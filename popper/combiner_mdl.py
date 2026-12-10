@@ -6,14 +6,16 @@
 # Céline Hocquette, Andreas Niskanen, Matti Järvisalo, Andrew Cropper:
 # Learning MDL Logic Programs from Noisy Data. AAAI 2024: 10553-10561
 
-from collections import defaultdict
+import heapq
+import time
 from . import maxsat
 from ortools.sat.python import cp_model
 from pysat.formula import IDPool
 from . import stats
 from . import logger
-from bitarray.util import subset, zeros, count_and, count_or
-from . util import prog_is_recursive, prog_has_invention, calc_prog_size, format_prog, reduce_prog, calc_rule_size
+from bitarray import bitarray
+from bitarray.util import zeros, count_and, any_and
+from . util import prog_is_recursive, prog_has_invention, calc_prog_size, reduce_prog, calc_rule_size
 from . state import update_best_hypothesis
 
 POS_EXAMPLE_WEIGHT = 1
@@ -77,12 +79,10 @@ class CombinerMDL:
         # maps hypothesis_hash:int -> hypothesis
         self.prog_lookup = {}
 
-        # dunno
+        # maps hypothesis_hash:int -> (size, tp, fp)
         self.scores = {}
 
         # stores hypothesis hashes that can be added to the combiner
-        # @AC, why this and prog_lookup?
-        # prog_lookup.keys() == self.saved_progs?
         self.saved_progs = set()
 
         # temp store of hypothesis hashes until we need call combine
@@ -90,7 +90,9 @@ class CombinerMDL:
 
         self.inconsistent = set()
 
-        # self.load_solver()
+        self._pool_version = 0
+        self._p1_witnesses = None
+        self._p1_version = (-1, -1)
 
     def add_prog(self, prog, prog_size, test_result):
         if self.decide_whether_to_combine(prog, prog_size, test_result):
@@ -162,8 +164,6 @@ class CombinerMDL:
 
         if not call_combine:
             return False
-        
-        self.filter_combine_programs(self.to_combine)
 
         with stats.duration('combine'):
             combine_result = self.update_best_prog(last_combine_stage=last_combine_stage)
@@ -171,60 +171,9 @@ class CombinerMDL:
         
         return combine_result
 
-    def build_incompatibility(self):
-        """
-        Computes pairwise rule incompatibility based on MDL gain.
-        incompatible[h] = set of rule hashes that should not be selected together.
-        """
-
-        incompatible = defaultdict(set)
-
-        progs = list(self.saved_progs)
-
-        for i in range(len(progs)):
-            h1 = progs[i]
-            pos1 = self.coverage_pos[h1]
-            neg1 = self.coverage_neg[h1]
-            size1, tp1, fp1 = self.scores[h1]
-
-            gain1 = tp1 - fp1 - size1
-
-            for j in range(i + 1, len(progs)):
-                h2 = progs[j]
-                pos2 = self.coverage_pos[h2]
-                neg2 = self.coverage_neg[h2]
-                size2, tp2, fp2 = self.scores[h2]
-
-                gain2 = tp2 - fp2 - size2
-
-                # --- UNION COVERAGE ---
-                tp_union = count_or(pos1, pos2)
-                fp_union = count_or(neg1, neg2)
-                size_union = size1 + size2
-
-                gain_union = tp_union - fp_union - size_union
-
-                # --- BASIC INCOMPATIBILITY CONDITION ---
-                if gain_union <= max(gain1, gain2):
-                    # print('poo', h1, h2)
-                    incompatible[h1].add(h2)
-                    incompatible[h2].add(h1)
-
-        return incompatible
-
     def decide_whether_to_combine(self, prog, prog_size, test_result):
         pos_covered, neg_covered = test_result.pos_covered, test_result.neg_covered
         tp, fp = test_result.tp, test_result.fp
-        inconsistent = test_result.inconsistent
-
-        best_mdl = self.state.best_hypothesis_mdl if self.state.best_hypothesis_mdl else float('inf')
-        if (fp+ prog_size) >= best_mdl:
-            print(fp + prog_size, best_mdl, format_prog(prog))
-            assert(False)
-        # Removing a rule saves its size, but may remove none of its false
-        # positives: those can also be covered by other selected rules.
-        if tp <= prog_size:
-            assert(False)
 
         local_delete = set()
 
@@ -277,146 +226,252 @@ class CombinerMDL:
 
         return True
 
-    def filter_combine_programs(self, to_combine_set):
+    # Before the last combine stage apply only Filter 0, because later rules can break the bounds of the other filters and a removed rule never returns
+    # At the last combine stage apply Filter 1 and then Filter 4 in rounds
+    # We stop when a round removes less than 1% of the pool, because later rounds then cost much more than they remove
+    # Filters 2 and 3 are temporarily disabled because they are too slow on large pools
+    def filter_combine_programs(self, to_combine_set, last_combine_stage):
         xs = self.saved_progs | to_combine_set
-        min_sz = min(self.scores[prog][0] for prog in xs)
-        must_beat = self.state.best_hypothesis_mdl - min_sz
+        if not last_combine_stage:
+            filters = [self._too_costly_rules_any_stage]
+        else:
+            filters = [self._too_costly_rules, self._conflict_group_rules]
+            # filters.append(self._droppable_rules)
+            # filters.append(self._dominated_rules)
+        while xs:
+            pool_size = len(xs)
+            for f in filters:
+                if not xs:
+                    break
+                to_delete = f(xs)
+                for prog_hash in to_delete:
+                    self._remove_prog(prog_hash)
+                xs -= to_delete
+            if pool_size - len(xs) < max(1, pool_size / 100):
+                break
 
+    # Filter 0: remove rule r if size(r) + fp(r) + min_sz >= best MDL, where min_sz is the smallest size of a pool rule
+    # The bound also holds for rules generated later, because Popper generates rules in increasing size, so a later partner of r has size at least min_sz
+    def _too_costly_rules_any_stage(self, xs):
+        min_sz = min(self.scores[prog_hash][0] for prog_hash in xs)
+        must_beat = self.state.best_hypothesis_mdl - min_sz
+        return {prog_hash for prog_hash in xs if self.scores[prog_hash][0] + self.scores[prog_hash][2] >= must_beat}
+
+    # Every single rule is scored as a hypothesis on its own, so a hypothesis with rule r that beats the best MDL has another rule, which we call its partner
+    # The partner of r has size at least min_sz(r), the smallest size of a pool rule other than r, which is infinite if r is the only pool rule
+    def _min_partner_sizes(self, xs):
+        sizes = heapq.nsmallest(2, (self.scores[prog_hash][0] for prog_hash in xs))
+        smallest = sizes[0]
+        second = sizes[1] if len(sizes) == 2 else float('inf')
+        return {prog_hash: second if self.scores[prog_hash][0] == smallest else smallest for prog_hash in xs}
+
+    # Filter 1: remove rule r if num_uncovered + size(r) + fp(r) + min_sz(r) >= best MDL, where num_uncovered is the number of positive examples no pool rule covers
+    # For instance, with best MDL 128, num_uncovered 90, and min_sz(r) 2, a rule of size 5 with 32 false positives costs at least 129, so we remove it
+    def _too_costly_rules(self, xs):
+        covered = zeros(self.tester.num_pos)
+        for prog_hash in xs:
+            covered |= self.coverage_pos[prog_hash]
+        num_uncovered = self.tester.num_pos - covered.count(1)
+        min_sz = self._min_partner_sizes(xs)
+        must_beat = self.state.best_hypothesis_mdl - num_uncovered
+        return {prog_hash for prog_hash in xs if self.scores[prog_hash][0] + self.scores[prog_hash][2] + min_sz[prog_hash] >= must_beat}
+
+    # Filter 4: a group is a positive p, negatives N, and rules R0, where every pool rule that covers p either covers a negative in N or is in R0
+    # Any hypothesis then misses p, covers a negative in N, or pays one literal of a rule in R0, so each group forces a cost of at least 1
+    # Groups share no examples and each rule r is in R0 of at most size(r) groups, so the costs of different groups never coincide
+    # For instance, if only r1, r2, and r3 cover p1, only r1 and r2 cover n1, and only r3 covers n2, then (p1, {n1, n2}, {}) forces one error
+    # If a rule r4 with no negatives also covers p1, then (p1, {n1, n2}, {r4}) forces one error or one literal of r4
+    # Remove rule r if size(r) + fp(r) + E(r) + max(min_sz(r), R(r)) >= best MDL, where E(r) and R(r) count the groups with empty and non-empty R0 that r does not touch
+    # A rule touches a group if it covers a negative in N or is in R0, and we use max because a partner rule may pay for the R0 groups with its own literals
+    def _conflict_group_rules(self, xs):
+        num_pos, num_neg = self.tester.num_pos, self.tester.num_neg
+        rules_covering = [[] for _ in range(num_pos)]
+        for prog_hash in xs:
+            for p in self.coverage_pos[prog_hash].search(1):
+                rules_covering[p].append(prog_hash)
+
+        # greedily pack groups, starting with the positives that the fewest rules cover
+        used_neg = zeros(num_neg)
+        budget = {prog_hash: self.scores[prog_hash][0] for prog_hash in xs}
+        neg_group = {}
+        r0_groups = {}
+        group_has_r0 = []
+        for p in sorted(range(num_pos), key=lambda p: len(rules_covering[p])):
+            chosen = zeros(num_neg)
+            r0 = []
+            packed = True
+            for prog_hash in rules_covering[p]:
+                neg = self.coverage_neg[prog_hash]
+                if any_and(neg, chosen):
+                    continue
+                i = (neg & ~used_neg).find(1)
+                if i >= 0:
+                    chosen[i] = 1
+                elif budget[prog_hash] > 0:
+                    r0.append(prog_hash)
+                else:
+                    packed = False
+                    break
+            if not packed:
+                continue
+            g = len(group_has_r0)
+            group_has_r0.append(bool(r0))
+            used_neg |= chosen
+            for n in chosen.search(1):
+                neg_group[n] = g
+            for prog_hash in r0:
+                budget[prog_hash] -= 1
+                r0_groups.setdefault(prog_hash, set()).add(g)
+
+        num_r0 = sum(group_has_r0)
+        num_plain = len(group_has_r0) - num_r0
+        min_sz = self._min_partner_sizes(xs)
+        best = self.state.best_hypothesis_mdl
         to_delete = set()
         for prog_hash in xs:
+            size, _, fp = self.scores[prog_hash]
+            partner = min_sz[prog_hash]
+            # touching groups only lowers the bound, so skip rules that cannot reach the best MDL even if they touch no group
+            if size + fp + num_plain + max(partner, num_r0) < best:
+                continue
+            touched = {neg_group[n] for n in self.coverage_neg[prog_hash].search(1) if n in neg_group}
+            touched |= r0_groups.get(prog_hash, set())
+            touched_r0 = sum(1 for g in touched if group_has_r0[g])
+            plain = num_plain - (len(touched) - touched_r0)
+            with_r0 = num_r0 - touched_r0
+            if size + fp + plain + max(partner, with_r0) >= best:
+                to_delete.add(prog_hash)
+        return to_delete
+
+    # For each negative example n, neg_count[n] is the number of pool rules that cover n, and neg_inter[n] is the positives that all of them cover
+    # neg_inter[n] is None once it is empty, because an empty intersection stays empty and n then cancels nothing
+    # If needed is given, we only compute these for the negatives in needed
+    def _negative_coverage(self, xs, needed=None):
+        neg_count, neg_inter = {}, {}
+        for prog_hash in xs:
+            pos = self.coverage_pos[prog_hash]
+            neg = self.coverage_neg[prog_hash]
+            if needed is not None:
+                neg = neg & needed
+            for n in neg.search(1):
+                count = neg_count.get(n)
+                if count is None:
+                    neg_count[n] = 1
+                    neg_inter[n] = pos
+                    continue
+                neg_count[n] = count + 1
+                inter = neg_inter[n]
+                if inter is None:
+                    continue
+                # copy on the second hit, then intersect in place
+                if count == 1:
+                    inter = bitarray(inter)
+                inter &= pos
+                neg_inter[n] = inter if inter.any() else None
+        return neg_count, neg_inter
+
+    # A negative n of rule r cancels a positive p of r if every pool rule that covers n also covers p, because dropping r then either keeps p covered or uncovers n
+    # The credit of r is the number of negatives only r covers plus a greedy matching of its other negatives to the eligible positives they cancel
+    # If need is given, we stop as soon as the credit reaches need
+    def _credit(self, prog_hash, eligible, neg_count, neg_inter, need=None):
+        credit = 0
+        used = zeros(self.tester.num_pos)
+        for n in self.coverage_neg[prog_hash].search(1):
+            if neg_count[n] == 1:
+                credit += 1
+            else:
+                inter = neg_inter[n]
+                if inter is None:
+                    continue
+                i = (inter & eligible & ~used).find(1)
+                if i < 0:
+                    continue
+                used[i] = 1
+                credit += 1
+            if credit == need:
+                break
+        return credit
+
+    # Filter 3 is temporarily disabled in filter_combine_programs because it is too slow on large pools
+    # Filter 3: remove rule r if tp(r) - credit(r) <= size(r), because dropping r from any hypothesis then never increases the MDL
+    # For instance, r has size 4, covers positives p1 to p5 and negative n1, and the only other rule that covers n1 also covers p5, so n1 cancels p5 and 5 - 1 <= 4
+    def _droppable_rules(self, xs):
+        to_delete = set()
+        candidates = []
+        needed = zeros(self.tester.num_neg)
+        for prog_hash in xs:
             size, tp, fp = self.scores[prog_hash]
-            if fp + size >= must_beat:
+            # the credit is at most fp, so a rule with tp - fp > size can never be removed
+            if fp == 0 or tp - fp > size:
+                continue
+            if tp <= size:
                 to_delete.add(prog_hash)
                 continue
+            candidates.append(prog_hash)
+            needed |= self.coverage_neg[prog_hash]
+        if not candidates:
+            return to_delete
+        # only the negatives of candidates matter, but we count every pool rule that covers them
+        neg_count, neg_inter = self._negative_coverage(xs, needed)
+        for prog_hash in candidates:
+            size, tp, _ = self.scores[prog_hash]
+            need = tp - size
+            if self._credit(prog_hash, self.coverage_pos[prog_hash], neg_count, neg_inter, need) >= need:
+                to_delete.add(prog_hash)
+        return to_delete
 
-        for prog_hash in to_delete:
-            self._remove_prog(prog_hash)
+    # Filter 2 is temporarily disabled in filter_combine_programs because it is too slow on large pools
+    # Filter 2: remove rule r2 if a kept rule r1 has size(r1) + missed + extra <= size(r2) + credit, so swapping r2 for r1 never increases the MDL
+    # Here missed counts positives r2 covers and r1 does not, extra counts negatives r1 covers and r2 does not, and credit is the credit of r2 over the missed positives
+    # For instance, r1 has size 4 and covers positives p1 to p5 and no negatives, r2 has size 4 and covers positives p1 to p6 and negatives n1 and n2, and no other pool rule covers n1
+    # Then missed is 1 (p6), extra is 0, and credit is at least 1 (n1), so 4 + 1 + 0 <= 4 + 1
+    # Swapping r2 for r1 in any hypothesis costs at most 4 (r1) + 1 (p6) and saves at least 4 (r2) + 1 (n1), so the MDL never increases and we remove r2
+    # A rule with credit 0 needs no check, because decide_whether_to_combine already compared it with every pool rule
+    def _dominated_rules(self, xs):
+        neg_count, neg_inter = self._negative_coverage(xs)
+        by_size = sorted(xs, key=lambda prog_hash: self.scores[prog_hash][0])
+        to_delete = set()
+        for r2 in xs:
+            size2, tp2, fp2 = self.scores[r2]
+            if fp2 == 0:
+                continue
+            pos2, neg2 = self.coverage_pos[r2], self.coverage_neg[r2]
+            # the credit over all positives of r2 bounds the credit over any subset of them
+            max_credit = self._credit(r2, pos2, neg_count, neg_inter)
+            if max_credit == 0:
+                continue
+            limit = size2
+            for r1 in by_size:
+                size1, tp1, fp1 = self.scores[r1]
+                if size1 - max_credit > limit:
+                    break
+                # a rule already marked for removal cannot justify removing another one
+                if r1 == r2 or r1 in to_delete:
+                    continue
+                if size1 + max(0, tp2 - tp1) + max(0, fp1 - fp2) - max_credit > limit:
+                    continue
+                missed_pos = pos2 & ~self.coverage_pos[r1]
+                missed = missed_pos.count(1)
+                if size1 + missed + max(0, fp1 - fp2) - max_credit > limit:
+                    continue
+                extra = count_and(self.coverage_neg[r1], ~neg2)
+                cost = size1 + missed + extra
+                if cost - max_credit > limit:
+                    continue
+                if cost - self._credit(r2, missed_pos, neg_count, neg_inter) <= limit:
+                    to_delete.add(r2)
+                    break
+        return to_delete
 
-    def add_inconsistent(self, prog_hash):
-        self.inconsistent.add(prog_hash)
+    def add_inconsistent(self, prog):
+        self.inconsistent.add(prog)
 
-    def find_combination_norec_maxsat(self, last_combine_stage=False):
-        encoding = []
-        ruleid_to_rule = {}
-        ruleid_to_size = {}
+    def find_combination_norec_cp(self):
+        # time left of the run, measured as the generator loop in loop.py measures it
+        time_left = self.settings.timeout - (time.time() - self.state._start_time)
+        if time_left <= 0:
+            return False
 
-        num_pos = self.tester.num_pos
-        num_neg = self.tester.num_neg
-
-        # Pre-allocated arrays completely bypass dictionary hashing overhead
-        rules_covering_pos = [[] for _ in range(num_pos)]
-        rules_covering_neg = [[] for _ in range(num_neg)]
-
-        soft_clauses = []
-        weights = []
-
-        # VARIABLE OFFSET MATH:
-        # Rules get IDs 1 to N. Pos examples start after N. Neg examples start after Pos.
-        N = len(self.saved_progs)
-        neg_var = lambda ex: N + num_pos + 1 + ex
-
-
-        # tmp_dump = {}
-
-        # 1. PARSE RULES & POPULATE SIZES/COVERAGE
-        for k, prog_hash in enumerate(self.saved_progs, start=1):
-            prog = self.prog_lookup[prog_hash]
-            rule = next(iter(prog))
-
-            # tmp_dump[k] = prog
-
-            size = calc_rule_size(rule)
-            ruleid_to_rule[k] = rule
-            ruleid_to_size[k] = size
-
-            for ex in self.coverage_pos[prog_hash].search(1):
-                rules_covering_pos[ex].append(k)
-
-            for ex in self.coverage_neg[prog_hash].search(1):
-                rules_covering_neg[ex].append(k)
-
-            # Soft clause: Reward the solver for NOT picking the rule (minimises size)
-            soft_clauses.append([-k])
-            weights.append(size)
-
-        # 2. ENCODE POSITIVE EXAMPLES (Minimise FN)
-        for ex in range(num_pos):
-            pvar = N + 1 + ex
-
-            # Hard clause: If example is covered (pvar), at least one covering rule MUST be true
-            encoding.append([-pvar] + rules_covering_pos[ex])
-
-            # if len(rules_covering_pos[ex]) == 1:
-            #     h = tmp_dump[rules_covering_pos[ex][0]]
-            #     print(format_prog(h))
-            #     # pos_covered, neg_covered = self.tester.test_prog_all(new_solution)
-            #     # tp_ = self.tester.num_pos - fn
-            #     # tn_ = self.tester.num_neg - fp
-            #     # size, tp, fp = self.scores[h]
-            #     # print(f'asda price ex:{ex} h:{h} size:{size} tp:{tp} fp:{fp}')
-
-
-            # Soft clause: Reward the solver for covering the positive example
-            soft_clauses.append([pvar])
-            weights.append(POS_EXAMPLE_WEIGHT)
-
-        # 3. ENCODE NEGATIVE EXAMPLES (Minimise FP)
-        for ex in range(num_neg):
-            nvar = neg_var(ex)
-            # Hard clause: If ANY covering rule is true, the negative example MUST be covered (nvar)
-            for rule_k in rules_covering_neg[ex]:
-                encoding.append([nvar, -rule_k])
-
-            # Soft clause: Reward the solver for NOT covering the negative example
-            soft_clauses.append([-nvar])
-            weights.append(NEG_EXAMPLE_WEIGHT)
-
-        # if trick:
-        #     incompatible = self.build_incompatibility()
-
-        #     # hash_to_ruleid = {}
-        #     for k, prog_hash in enumerate(self.saved_progs, start=1):
-        #         hash_to_ruleid[prog_hash] = k
-
-        #     for h1, bad_set in incompatible.items():
-        #         r1 = hash_to_ruleid[h1]
-        #         for h2 in bad_set:
-        #             r2 = hash_to_ruleid[h2]
-        #             if r1 < r2:
-        #                 encoding.append([-r1, -r2])  # hard clause
-
-        if last_combine_stage or not self.settings.nuwls:
-            _, model = maxsat.exact_maxsat_solve(encoding, soft_clauses, weights)
-        else:
-            _, model = maxsat.anytime_maxsat_solve(encoding, soft_clauses, weights, self.settings.anytime_timeout)
-
-        if model is None:
-            return [], False
-
-        selected = [k for k in ruleid_to_rule if model[k-1] > 0]
-
-        best_size = sum(ruleid_to_size[k] for k in selected)
-
-        # Count FNs: Check the pos_var range in the model
-        fn = sum(1 for ex in range(num_pos) if model[N + ex] < 0)
-
-        # Count FPs: Check the neg_var range in the model
-        fp = sum(1 for ex in range(num_neg) if model[N + num_pos + ex] > 0)
-
-        # Calculate the actual MDL Score
-        mdl = (POS_EXAMPLE_WEIGHT * fn) + (NEG_EXAMPLE_WEIGHT * fp) + best_size
-        mdl_ = self.state.best_hypothesis_mdl if self.state.best_hypothesis_mdl else float('inf')
-
-        # Ensure this new model is strictly better than the global best
-        if mdl_ <= mdl:
-            return [], False
-
-        best_prog = [ruleid_to_rule[k] for k in selected]
-
-        # Returns the raw fn + fp + size as requested in your snippet
-        return best_prog, mdl
-
-    def find_combination_norec_cp(self, last_combine_stage=False):
         model, rule_vars, fn_vars, fp_vars, ruleid_to_rule, ruleid_to_size, total_mdl_expr = self._build_mdl_model()
 
         mdl_limit = self.state.best_hypothesis_mdl if self.state.best_hypothesis_mdl else float('inf')
@@ -434,9 +489,8 @@ class CombinerMDL:
         solver = cp_model.CpSolver()
         solver.parameters.num_search_workers = 1
         solver.parameters.linearization_level = 2
-
-        if not last_combine_stage:
-            solver.parameters.max_time_in_seconds = self.settings.anytime_timeout
+        # if the solve runs out of time, the best hypothesis found so far (by ILS or this solve) stands
+        solver.parameters.max_time_in_seconds = time_left
 
         printer = SetCoverProgressPrinter(
             rule_vars=rule_vars,
@@ -450,17 +504,11 @@ class CombinerMDL:
             state=self.state,
         )
 
-        status = solver.Solve(model, printer)
-
-        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            return [], False
-
-        mdl = solver.ObjectiveValue()
-        if mdl_limit <= mdl:
-            return [], False
-
-        best_prog = [ruleid_to_rule[k] for k, var in rule_vars.items() if solver.Value(var)]
-        return best_prog, mdl
+        # the printer updates the state for every improving solution, so compare
+        # the best hypothesis before and after the solve to see whether it improved
+        best_before = self.state.best_hypothesis
+        solver.Solve(model, printer)
+        return self.state.best_hypothesis is not best_before
 
 
     def _build_mdl_model(self):
@@ -507,16 +555,7 @@ class CombinerMDL:
 
         return model, rule_vars, fn_vars, fp_vars, ruleid_to_rule, ruleid_to_size, total_mdl_expr
 
-    # OLD!
-    # NEEDS REFACTORING
-    def find_combination(self, last_combine_stage=False):
-        # print('')
-        # print(f'lex:{self.settings.lex}')
-        # print(f'best_mdl:{self.state.best_hypothesis_mdl}')
-        # print(f'best_prog_score:{self.state.best_hypothesis_score}')
-        # print(f'best_prog_size:{self.state.best_hypothesis_size}')
-
-        # timeout = self.settings.maxsat_timeout
+    def find_combination(self):
         encoding = []
 
         rulehash_to_id = {}
@@ -527,7 +566,6 @@ class CombinerMDL:
         programs_covering_pos_example = {}
         programs_covering_neg_example = {}
         program_var = {}
-        program_clauses = {}
         vpool = IDPool()
 
         pos_example_covered_var = {}
@@ -544,22 +582,12 @@ class CombinerMDL:
             neg_example_covered_var[i] = vpool.id("neg_example_covered({0})".format(i))
             programs_covering_neg_example[i] = []
 
-        rule_var = {}
-
         for program_count, prog_hash in enumerate(self.saved_progs):
 
             prog = self.prog_lookup[prog_hash]
 
             pos_covered = self.coverage_pos[prog_hash]
             neg_covered = self.coverage_neg[prog_hash]
-
-            # UNCOMMENT TO SHOW PROGRAMS ADDED TO THE SOLVER
-            # tp = len(pos_covered)
-            # fp = len(neg_covered)
-            # size = calc_prog_size(prog)
-            # fn = self.tester.num_pos - tp
-            # print(f'size: {size} fp:{fp} tp:{tp} mdl:{size + fp + fn} {format_prog(prog)}')
-            # print(sorted(pos_covered))
 
             for ex, x in enumerate(pos_covered):
                 if x == 1:
@@ -572,7 +600,6 @@ class CombinerMDL:
                     programs_covering_neg_example[ex].append(program_count)
 
             rule_vars = []
-            ids = []
             for rule in prog:
                 rule_hash = hash(rule)
                 if rule_hash not in rulehash_to_id:
@@ -580,33 +607,21 @@ class CombinerMDL:
                     rulehash_to_id[rule_hash] = k
                     ruleid_to_rule[k] = rule
                     ruleid_to_size[k] = calc_rule_size(rule)
-                    ids.append(k)
-                else:
-                    ids.append(rulehash_to_id[rule_hash])
 
-            for rule in prog:
-                rule_hash = hash(rule)
                 rule_id = rulehash_to_id[rule_hash]
-
                 if rule_id not in rule_var:
                     rule_var[rule_id] = vpool.id("rule({0}))".format(rule_id))
-
                 rule_vars.append(rule_var[rule_id])
 
             if len(rule_vars) == 1:
                 program_var[program_count] = rule_vars[0]
-                program_clauses[program_count] = []
             else:
                 program_var[program_count] = vpool.id("program({0})".format(program_count))
                 pvar = program_var[program_count]
 
-                clause = [pvar] + [-var for var in rule_vars]
-                encoding.append(clause)
-                program_clauses[program_count] = [clause]
+                encoding.append([pvar] + [-var for var in rule_vars])
                 for var in rule_vars:
-                    clause = [-pvar, var]
-                    encoding.append(clause)
-                    program_clauses[program_count].append(clause)
+                    encoding.append([-pvar, var])
 
         for ex in pos_index:
             encoding.append([-pos_example_covered_var[ex]] + [program_var[p] for p in programs_covering_pos_example[ex]])
@@ -617,10 +632,6 @@ class CombinerMDL:
 
         soft_clauses = []
         weights = []
-
-        # if self.state.best_hypothesis_score:
-        #     tp_, fn_, tn_, fp_ = self.state.best_hypothesis_score
-        #     size_ = self.state.best_hypothesis_size
 
         for rule_id in rule_var:
             if rule_var[rule_id] is not None:
@@ -659,10 +670,7 @@ class CombinerMDL:
             mdl_ = self.state.best_hypothesis_mdl
 
         while True:
-            if last_combine_stage or not self.settings.nuwls:
-                _, model = maxsat.exact_maxsat_solve(encoding, soft_clauses, weights)
-            else:
-                _, model = maxsat.anytime_maxsat_solve(encoding, soft_clauses, weights, self.settings.anytime_timeout)
+            _, model = maxsat.exact_maxsat_solve(encoding, soft_clauses, weights)
 
             if model is None:
                 print("WARNING: No solution found, exit combiner.")
@@ -706,57 +714,230 @@ class CombinerMDL:
         best_prog = [ruleid_to_rule[k] for k in best_prog]
         return best_prog, best_fn + best_fp + best_size
 
-    def greedy_upper_bound(self):
-        covered_pos = zeros(self.tester.num_pos)
-        covered_neg = zeros(self.tester.num_neg)
+    def ils_upper_bound(self):
+        """Find a low-MDL subset of saved rules using multi-start local search.
 
-        total_size = 0
-        candidates = list(self.saved_progs)
+        Combines:
+          1. Greedy Fill (with min-delta early-exit and lazy false-positive counting)
+          2. Local Descent: 1-Drop, 1-for-1 Swap, and Greedy Fill to a local minimum
+          3. Warm-start from the previous best hypothesis + FP-weighted initial seeds
+             (suppresses over-general decoy rules)
+        """
+        num_pos = self.tester.num_pos
+        num_neg = self.tester.num_neg
+        pos_coverage = self.coverage_pos
+        neg_coverage = self.coverage_neg
+        scores = self.scores
 
-        out = []
-        while candidates:
-            best = None
-            best_delta = 0  # only accept strictly improving moves
+        # Adding a rule changes MDL by: size + new_fp - new_tp >= size - tp.
+        # Any rule with size - tp >= 0 can never improve MDL, so filter it out.
+        # Sorting ascending by this lower bound lets candidate scans break early.
+        min_possible_delta = {}
+        for rule_hash in self.saved_progs:
+            rule_size, rule_tp, _ = scores[rule_hash]
+            lower_bound = rule_size - rule_tp
+            if lower_bound < 0:
+                min_possible_delta[rule_hash] = lower_bound
 
-            for h in candidates:
-                new_tp = count_and(~covered_pos, self.coverage_pos[h])
-                new_fp = count_and(~covered_neg, self.coverage_neg[h])
-                size, tp, fp = self.scores[h]
+        sorted_candidates = sorted(min_possible_delta, key=min_possible_delta.__getitem__)
+        if not sorted_candidates:
+            return False
 
-                delta = size + new_fp - new_tp
+        def compute_coverage_counts(selected_rules):
+            """Return bitmasks of examples covered by >=1 rule and by >=2 rules.
 
-                if best is None or delta < best_delta:
-                    best = h
-                    best_delta = delta
+            With these two masks, examples covered *exclusively* by rule h in
+            selected_rules are simply: coverage[h] & ~cov_twice.
+            """
+            pos_cov_once, pos_cov_twice = zeros(num_pos), zeros(num_pos)
+            neg_cov_once, neg_cov_twice = zeros(num_neg), zeros(num_neg)
+            for rule_hash in selected_rules:
+                # Update >=2 mask before >=1 mask so overlaps with prior rules are recorded
+                pos_cov_twice |= pos_cov_once & pos_coverage[rule_hash]
+                pos_cov_once |= pos_coverage[rule_hash]
+                neg_cov_twice |= neg_cov_once & neg_coverage[rule_hash]
+                neg_cov_once |= neg_coverage[rule_hash]
+            return pos_cov_once, pos_cov_twice, neg_cov_once, neg_cov_twice
 
-            if best is None or best_delta >= 0:
-                break
+        def evaluate_mdl(selected_rules):
+            """Compute exact (mdl, total_size, tp, fn, fp) for a set of rule hashes."""
+            covered_pos = zeros(num_pos)
+            covered_neg = zeros(num_neg)
+            total_size = 0
+            for rule_hash in selected_rules:
+                total_size += scores[rule_hash][0]
+                covered_pos |= pos_coverage[rule_hash]
+                covered_neg |= neg_coverage[rule_hash]
+            tp = covered_pos.count(1)
+            fp = covered_neg.count(1)
+            fn = num_pos - tp
+            return int(total_size + fp + fn), total_size, tp, fn, fp
 
-            size, tp, fp = self.scores[best]
-            total_size += size
-            covered_pos |= self.coverage_pos[best]
-            covered_neg |= self.coverage_neg[best]
-            candidates.remove(best)
-            out.append(best)
+        def greedy_fill(initial_rules, fp_weight=1):
+            """Greedily add rules while (size + fp_weight * new_fp - new_tp) < 0."""
+            selected_rules = set(initial_rules)
+            pos_cov_once, _, neg_cov_once, _ = compute_coverage_counts(selected_rules)
 
-        fn = self.tester.num_pos - covered_pos.count(1)
-        fp = covered_neg.count(1)
+            while True:
+                uncovered_pos = ~pos_cov_once
+                uncovered_neg = ~neg_cov_once
+                best_rule = None
+                best_delta = 0
 
+                for rule_hash in sorted_candidates:
+                    # No remaining rule can beat best_delta even with 0 false positives
+                    if min_possible_delta[rule_hash] >= best_delta:
+                        break
+                    if rule_hash in selected_rules:
+                        continue
+
+                    # Compute positive gain first; skip negative bitmask if already unable to beat best_delta
+                    rule_size = scores[rule_hash][0]
+                    new_tp = count_and(uncovered_pos, pos_coverage[rule_hash])
+                    optimistic_delta = rule_size - new_tp
+                    if optimistic_delta >= best_delta:
+                        continue
+
+                    new_fp = count_and(uncovered_neg, neg_coverage[rule_hash])
+                    delta = optimistic_delta + fp_weight * new_fp
+                    if delta < best_delta:
+                        best_rule = rule_hash
+                        best_delta = delta
+
+                if best_rule is None:
+                    break
+                selected_rules.add(best_rule)
+                pos_cov_once |= pos_coverage[best_rule]
+                neg_cov_once |= neg_coverage[best_rule]
+
+            return selected_rules
+
+        def local_descent(initial_rules):
+            """Descend to a local minimum via 1-Drop, 1-for-1 Swap, and Greedy Fill."""
+            selected_rules = set(initial_rules)
+
+            while True:
+                pos_cov_once, pos_cov_twice, neg_cov_once, neg_cov_twice = compute_coverage_counts(selected_rules)
+                not_pos_cov_twice = ~pos_cov_twice
+                not_neg_cov_twice = ~neg_cov_twice
+
+                # 1. 1-Drop: dropping a rule saves its size and its unique FPs, but loses its unique TPs.
+                # Accept 0-cost drops (<= 0) to shrink |selected_rules| and open room for swaps.
+                best_drop_rule = None
+                best_drop_delta = 1
+                for rule_hash in selected_rules:
+                    unique_tp = count_and(pos_coverage[rule_hash], not_pos_cov_twice)
+                    unique_fp = count_and(neg_coverage[rule_hash], not_neg_cov_twice)
+                    drop_delta = -scores[rule_hash][0] - unique_fp + unique_tp
+                    if drop_delta < best_drop_delta:
+                        best_drop_rule = rule_hash
+                        best_drop_delta = drop_delta
+
+                if best_drop_delta <= 0:
+                    selected_rules.remove(best_drop_rule)
+                    continue
+
+                # 2. 1-for-1 Swap: apply the best replacement for the first improving out_rule.
+                not_pos_cov_once = ~pos_cov_once
+                not_neg_cov_once = ~neg_cov_once
+                swapped = False
+
+                for out_rule in list(selected_rules):
+                    unique_pos_out = pos_coverage[out_rule] & not_pos_cov_twice
+                    unique_neg_out = neg_coverage[out_rule] & not_neg_cov_twice
+                    drop_delta = -scores[out_rule][0] - unique_neg_out.count(1) + unique_pos_out.count(1)
+
+                    # Skip if even the globally best candidate cannot make this swap negative
+                    if drop_delta + min_possible_delta[sorted_candidates[0]] >= 0:
+                        continue
+
+                    # Examples that would be uncovered after removing out_rule
+                    uncovered_pos_after_drop = not_pos_cov_once | unique_pos_out
+                    uncovered_neg_after_drop = not_neg_cov_once | unique_neg_out
+
+                    best_in_rule = None
+                    best_swap_delta = 0
+                    for in_rule in sorted_candidates:
+                        if drop_delta + min_possible_delta[in_rule] >= best_swap_delta:
+                            break
+                        if in_rule in selected_rules:
+                            continue
+
+                        in_size = scores[in_rule][0]
+                        new_tp = count_and(uncovered_pos_after_drop, pos_coverage[in_rule])
+                        optimistic_swap_delta = drop_delta + in_size - new_tp
+                        if optimistic_swap_delta >= best_swap_delta:
+                            continue
+
+                        new_fp = count_and(uncovered_neg_after_drop, neg_coverage[in_rule])
+                        swap_delta = optimistic_swap_delta + new_fp
+                        if swap_delta < best_swap_delta:
+                            best_in_rule = in_rule
+                            best_swap_delta = swap_delta
+
+                    if best_in_rule is not None:
+                        selected_rules.remove(out_rule)
+                        selected_rules.add(best_in_rule)
+                        swapped = True
+                        break
+
+                if swapped:
+                    continue
+
+                # 3. Greedy Fill: check if any new rule became beneficial after drops/swaps
+                filled_rules = greedy_fill(selected_rules)
+                if len(filled_rules) > len(selected_rules):
+                    selected_rules = filled_rules
+                    continue
+
+                return selected_rules
+
+        best_rules = set()
+        best_eval = (num_pos + 1, 0, 0, num_pos, 0)  # (mdl, total_size, tp, fn, fp)
+
+        def record_if_better(candidate_rules):
+            """Update global best on strictly lower true MDL (tie-break on fewer rules)."""
+            nonlocal best_rules, best_eval
+            candidate_eval = evaluate_mdl(candidate_rules)
+            if candidate_eval[0] < best_eval[0] or (
+                candidate_eval[0] == best_eval[0] and len(candidate_rules) < len(best_rules)
+            ):
+                best_rules = candidate_rules
+                best_eval = candidate_eval
+                return True
+            return False
+
+        # Seed 1: standard forward greedy + local descent
+        record_if_better(local_descent(greedy_fill(())))
+
+        # Seed 2: warm-start from previous best hypothesis if its rules remain in the pool
+        if self.state.best_hypothesis:
+            prev_rule_hashes = {hash(r) for r in self.state.best_hypothesis}
+            prev_best_rules = [
+                rule_hash for rule_hash in self.saved_progs
+                if rule_hash in min_possible_delta
+                and hash(next(iter(self.prog_lookup[rule_hash]))) in prev_rule_hashes
+            ]
+            if prev_best_rules:
+                record_if_better(local_descent(prev_best_rules))
+
+        # Seed 3: FP-weighted greedy seeds suppress stacked over-general decoys during fill,
+        # while local_descent and record_if_better always optimize true unweighted MDL
+        for fp_weight in (2, 3, 4):
+            record_if_better(local_descent(greedy_fill((), fp_weight=fp_weight)))
+
+        prog_mdl, total_size, tp, fn, fp = best_eval
         mdl_limit = self.state.best_hypothesis_mdl if self.state.best_hypothesis_mdl else float('inf')
-        prog_mdl = int(total_size + fp + fn)
 
         if prog_mdl >= mdl_limit:
             return False
 
         prog = []
-        for prog_hash in out:
-            for rule in self.prog_lookup[prog_hash]:
+        for rule_hash in best_rules:
+            for rule in self.prog_lookup[rule_hash]:
                 prog.append(rule)
 
-        # pos_covered, neg_covered = self.tester.test_prog_all(new_solution)
-        tp = self.tester.num_pos - fn
-        tn = self.tester.num_neg - fp
-
+        tn = num_neg - fp
         update_best_hypothesis(
             self.settings,
             self.state,
@@ -764,36 +945,39 @@ class CombinerMDL:
             total_size,
             (tp, fn, tn, fp),
         )
-        logger.info(f'New bound from greedy search: {prog_mdl}')
+        logger.info(f'New bound from ILS search: {prog_mdl}')
 
         return True
 
     def update_best_prog(self, last_combine_stage=False):
-        new_progs = self.to_combine
+        if not self.saved_progs and not self.to_combine:
+            return False
 
-        self.saved_progs.update(new_progs)
+        # filter here rather than in combine() so the last combine stage, which
+        # loop.py calls directly, also filters its batch
+        self.filter_combine_programs(self.to_combine, last_combine_stage)
+        self.saved_progs.update(self.to_combine)
+        self.to_combine.clear()
         if not self.saved_progs:
             return False
 
-        new_hyp_found = False
+        if not self.settings.recursion_enabled:
+            new_hyp_found = self.ils_upper_bound()
+            if not last_combine_stage:
+                return new_hyp_found
+            # ILS may have lowered the best MDL, so filter again before the exact solve
+            if new_hyp_found:
+                self.filter_combine_programs(set(), last_combine_stage)
+            logger.info(f'Calling CP solver for final noisy combine stage with {len(self.saved_progs)} rules')
+            # the CP solver updates the best hypothesis itself (via SetCoverProgressPrinter)
+            if self.saved_progs and self.find_combination_norec_cp():
+                new_hyp_found = True
+            return new_hyp_found
 
-        if self.settings.recursion_enabled:
-            new_solution, cost = self.find_combination(last_combine_stage)
-        else:
-            # do a quick greedy search to determine an upperbound
-            new_hyp_found = self.greedy_upper_bound()
-
-            if not self.settings.nuwls:
-                if last_combine_stage:
-                    logger.info(f'Calling CP solver for final noisy combine stage with {len(self.saved_progs)} rules')
-                new_solution, cost = self.find_combination_norec_cp(last_combine_stage)
-            else:
-                if last_combine_stage:
-                    logger.info(f'Calling MaxSAT solver for final noisy combine stage with {len(self.saved_progs)} rules')
-                new_solution, cost = self.find_combination_norec_maxsat(last_combine_stage)
+        new_solution, cost = self.find_combination()
 
         if len(new_solution) == 0:
-            return new_hyp_found
+            return False
 
         if cost > self.state.best_hypothesis_mdl:
             assert(False)
