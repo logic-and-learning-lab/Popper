@@ -1048,7 +1048,7 @@ class CombinerMDL:
         """Find a low-MDL subset of saved rules using multi-start local search.
 
         Combines:
-          1. Greedy Fill (with min-delta early-exit and lazy false-positive counting)
+          1. Greedy Fill (vectorized NumPy bitwise_count with lazy FP counting)
           2. Local Descent: 1-Drop, 1-for-1 Swap, and Greedy Fill to a local minimum
           3. Warm-start from the previous best hypothesis + FP-weighted initial seeds
              (suppresses over-general decoy rules)
@@ -1061,153 +1061,186 @@ class CombinerMDL:
 
         # Adding a rule changes MDL by: size + new_fp - new_tp >= size - tp.
         # Any rule with size - tp >= 0 can never improve MDL, so filter it out.
-        # Sorting ascending by this lower bound lets candidate scans break early.
-        min_possible_delta = {}
+        # Sorting ascending by this lower bound lets swap scans slice a prefix via searchsorted.
+        items = []
         for rule_hash in self.saved_progs:
             rule_size, rule_tp, _ = scores[rule_hash]
             lower_bound = rule_size - rule_tp
             if lower_bound < 0:
-                min_possible_delta[rule_hash] = lower_bound
+                items.append((lower_bound, rule_size, rule_hash))
 
-        sorted_candidates = sorted(min_possible_delta, key=min_possible_delta.__getitem__)
-        if not sorted_candidates:
+        if not items:
             return False
+        items.sort(key=itemgetter(0))
 
-        def compute_coverage_counts(selected_rules):
-            """Return bitmasks of examples covered by >=1 rule and by >=2 rules.
+        M = len(items)
+        pos_bytes = (num_pos + 7) // 8
+        neg_bytes = (num_neg + 7) // 8
+        w_pos = (pos_bytes + ((-pos_bytes) % 8)) // 8
+        w_neg = (neg_bytes + ((-neg_bytes) % 8)) // 8
 
-            With these two masks, examples covered *exclusively* by rule h in
-            selected_rules are simply: coverage[h] & ~cov_twice.
-            """
-            pos_cov_once, pos_cov_twice = zeros(num_pos), zeros(num_pos)
-            neg_cov_once, neg_cov_twice = zeros(num_neg), zeros(num_neg)
-            for rule_hash in selected_rules:
-                # Update >=2 mask before >=1 mask so overlaps with prior rules are recorded
-                pos_cov_twice |= pos_cov_once & pos_coverage[rule_hash]
-                pos_cov_once |= pos_coverage[rule_hash]
-                neg_cov_twice |= neg_cov_once & neg_coverage[rule_hash]
-                neg_cov_once |= neg_coverage[rule_hash]
-            return pos_cov_once, pos_cov_twice, neg_cov_once, neg_cov_twice
+        lb_arr = np.empty(M, dtype=np.int32)
+        sz_arr = np.empty(M, dtype=np.int32)
+        hashes = [None] * M
+        h_to_idx = {}
 
-        def evaluate_mdl(selected_rules):
-            """Compute exact (mdl, total_size, tp, fn, fp) for a set of rule hashes."""
-            covered_pos = zeros(num_pos)
-            covered_neg = zeros(num_neg)
+        # Pack bitarrays into contiguous (M, W) uint64 matrices (zero-padded tail bits)
+        pos_stride = w_pos * 8
+        neg_stride = w_neg * 8
+        pos_buf = bytearray(M * pos_stride)
+        neg_buf = bytearray(M * neg_stride) if w_neg else None
+
+        for i, (lb, sz, rule_hash) in enumerate(items):
+            lb_arr[i] = lb
+            sz_arr[i] = sz
+            hashes[i] = rule_hash
+            h_to_idx[rule_hash] = i
+            pb = pos_coverage[rule_hash].tobytes()
+            pos_buf[i * pos_stride : i * pos_stride + len(pb)] = pb
+            if w_neg:
+                nb = neg_coverage[rule_hash].tobytes()
+                neg_buf[i * neg_stride : i * neg_stride + len(nb)] = nb
+
+        pos_mat = np.frombuffer(pos_buf, dtype=np.uint64).reshape(M, w_pos)
+        neg_mat = np.frombuffer(neg_buf, dtype=np.uint64).reshape(M, w_neg) if w_neg else None
+        min_global_lb = int(lb_arr[0])
+
+        def compute_coverage_counts(selected_idxs):
+            """Return uint64 masks of examples covered by >=1 rule and by >=2 rules."""
+            p1 = np.zeros(w_pos, dtype=np.uint64)
+            p2 = np.zeros(w_pos, dtype=np.uint64)
+            n1 = np.zeros(w_neg, dtype=np.uint64) if w_neg else None
+            n2 = np.zeros(w_neg, dtype=np.uint64) if w_neg else None
+            for idx in selected_idxs:
+                p = pos_mat[idx]
+                p2 |= p1 & p
+                p1 |= p
+                if w_neg:
+                    n = neg_mat[idx]
+                    n2 |= n1 & n
+                    n1 |= n
+            return p1, p2, n1, n2
+
+        def evaluate_mdl(selected_idxs):
+            """Compute exact (mdl, total_size, tp, fn, fp) for a set of rule indices."""
+            p1 = np.zeros(w_pos, dtype=np.uint64)
+            n1 = np.zeros(w_neg, dtype=np.uint64) if w_neg else None
             total_size = 0
-            for rule_hash in selected_rules:
-                total_size += scores[rule_hash][0]
-                covered_pos |= pos_coverage[rule_hash]
-                covered_neg |= neg_coverage[rule_hash]
-            tp = covered_pos.count(1)
-            fp = covered_neg.count(1)
+            for idx in selected_idxs:
+                total_size += int(sz_arr[idx])
+                p1 |= pos_mat[idx]
+                if w_neg:
+                    n1 |= neg_mat[idx]
+            tp = int(np.bitwise_count(p1).sum())
+            fp = int(np.bitwise_count(n1).sum()) if w_neg else 0
             fn = num_pos - tp
             return int(total_size + fp + fn), total_size, tp, fn, fp
 
-        def greedy_fill(initial_rules, fp_weight=1):
+        def greedy_fill(initial_idxs, fp_weight=1):
             """Greedily add rules while (size + fp_weight * new_fp - new_tp) < 0."""
-            selected_rules = set(initial_rules)
-            pos_cov_once, _, neg_cov_once, _ = compute_coverage_counts(selected_rules)
+            selected = set(initial_idxs)
+            sel_mask = np.zeros(M, dtype=bool)
+            if selected:
+                sel_mask[list(selected)] = True
+            p1, _, n1, _ = compute_coverage_counts(selected)
 
             while True:
-                uncovered_pos = ~pos_cov_once
-                uncovered_neg = ~neg_cov_once
-                best_rule = None
-                best_delta = 0
-
-                for rule_hash in sorted_candidates:
-                    # No remaining rule can beat best_delta even with 0 false positives
-                    if min_possible_delta[rule_hash] >= best_delta:
-                        break
-                    if rule_hash in selected_rules:
-                        continue
-
-                    # Compute positive gain first; skip negative bitmask if already unable to beat best_delta
-                    rule_size = scores[rule_hash][0]
-                    new_tp = count_and(uncovered_pos, pos_coverage[rule_hash])
-                    optimistic_delta = rule_size - new_tp
-                    if optimistic_delta >= best_delta:
-                        continue
-
-                    new_fp = count_and(uncovered_neg, neg_coverage[rule_hash])
-                    delta = optimistic_delta + fp_weight * new_fp
-                    if delta < best_delta:
-                        best_rule = rule_hash
-                        best_delta = delta
-
-                if best_rule is None:
+                up = ~p1
+                new_tp = np.bitwise_count(pos_mat & up).sum(axis=1, dtype=np.int32)
+                opt_delta = sz_arr - new_tp
+                opt_delta[sel_mask] = 0
+                cand = np.flatnonzero(opt_delta < 0)
+                if cand.size == 0:
                     break
-                selected_rules.add(best_rule)
-                pos_cov_once |= pos_coverage[best_rule]
-                neg_cov_once |= neg_coverage[best_rule]
 
-            return selected_rules
+                if w_neg:
+                    new_fp = np.bitwise_count(neg_mat[cand] & ~n1).sum(axis=1, dtype=np.int32)
+                    deltas = opt_delta[cand] + fp_weight * new_fp
+                else:
+                    deltas = opt_delta[cand]
 
-        def local_descent(initial_rules):
+                bi = int(np.argmin(deltas))
+                if deltas[bi] >= 0:
+                    break
+                best_idx = int(cand[bi])
+                selected.add(best_idx)
+                sel_mask[best_idx] = True
+                p1 |= pos_mat[best_idx]
+                if w_neg:
+                    n1 |= neg_mat[best_idx]
+
+            return selected
+
+        def local_descent(initial_idxs):
             """Descend to a local minimum via 1-Drop, 1-for-1 Swap, and Greedy Fill."""
-            selected_rules = set(initial_rules)
+            selected = set(initial_idxs)
+            sel_mask = np.zeros(M, dtype=bool)
+            if selected:
+                sel_mask[list(selected)] = True
 
             while True:
-                pos_cov_once, pos_cov_twice, neg_cov_once, neg_cov_twice = compute_coverage_counts(selected_rules)
-                not_pos_cov_twice = ~pos_cov_twice
-                not_neg_cov_twice = ~neg_cov_twice
+                p1, p2, n1, n2 = compute_coverage_counts(selected)
+                np2 = ~p2
+                nn2 = ~n2 if w_neg else None
 
-                # 1. 1-Drop: dropping a rule saves its size and its unique FPs, but loses its unique TPs.
-                # Accept 0-cost drops (<= 0) to shrink |selected_rules| and open room for swaps.
-                best_drop_rule = None
+                # 1. 1-Drop: dropping a rule saves its size and unique FPs, but loses unique TPs.
+                # Accept 0-cost drops (<= 0) to shrink |selected| and open room for swaps.
+                best_drop_idx = None
                 best_drop_delta = 1
-                for rule_hash in selected_rules:
-                    unique_tp = count_and(pos_coverage[rule_hash], not_pos_cov_twice)
-                    unique_fp = count_and(neg_coverage[rule_hash], not_neg_cov_twice)
-                    drop_delta = -scores[rule_hash][0] - unique_fp + unique_tp
+                for idx in selected:
+                    unique_tp = int(np.bitwise_count(pos_mat[idx] & np2).sum())
+                    unique_fp = int(np.bitwise_count(neg_mat[idx] & nn2).sum()) if w_neg else 0
+                    drop_delta = -int(sz_arr[idx]) - unique_fp + unique_tp
                     if drop_delta < best_drop_delta:
-                        best_drop_rule = rule_hash
+                        best_drop_idx = idx
                         best_drop_delta = drop_delta
 
                 if best_drop_delta <= 0:
-                    selected_rules.remove(best_drop_rule)
+                    selected.remove(best_drop_idx)
+                    sel_mask[best_drop_idx] = False
                     continue
 
-                # 2. 1-for-1 Swap: apply the best replacement for the first improving out_rule.
-                not_pos_cov_once = ~pos_cov_once
-                not_neg_cov_once = ~neg_cov_once
+                # 2. 1-for-1 Swap: apply the best replacement for the first improving out_idx.
+                np1 = ~p1
+                nn1 = ~n1 if w_neg else None
                 swapped = False
 
-                for out_rule in list(selected_rules):
-                    unique_pos_out = pos_coverage[out_rule] & not_pos_cov_twice
-                    unique_neg_out = neg_coverage[out_rule] & not_neg_cov_twice
-                    drop_delta = -scores[out_rule][0] - unique_neg_out.count(1) + unique_pos_out.count(1)
+                for out_idx in list(selected):
+                    up_out = pos_mat[out_idx] & np2
+                    un_out = neg_mat[out_idx] & nn2 if w_neg else None
+                    utp_out = int(np.bitwise_count(up_out).sum())
+                    ufp_out = int(np.bitwise_count(un_out).sum()) if w_neg else 0
+                    drop_delta = -int(sz_arr[out_idx]) - ufp_out + utp_out
 
-                    # Skip if even the globally best candidate cannot make this swap negative
-                    if drop_delta + min_possible_delta[sorted_candidates[0]] >= 0:
+                    if drop_delta + min_global_lb >= 0:
                         continue
 
-                    # Examples that would be uncovered after removing out_rule
-                    uncovered_pos_after_drop = not_pos_cov_once | unique_pos_out
-                    uncovered_neg_after_drop = not_neg_cov_once | unique_neg_out
+                    hi = int(np.searchsorted(lb_arr, -drop_delta, side='left'))
+                    if hi == 0:
+                        continue
 
-                    best_in_rule = None
-                    best_swap_delta = 0
-                    for in_rule in sorted_candidates:
-                        if drop_delta + min_possible_delta[in_rule] >= best_swap_delta:
-                            break
-                        if in_rule in selected_rules:
-                            continue
+                    up_after = np1 | up_out
+                    new_tp = np.bitwise_count(pos_mat[:hi] & up_after).sum(axis=1, dtype=np.int32)
+                    opt_swap = drop_delta + sz_arr[:hi] - new_tp
+                    opt_swap[sel_mask[:hi]] = 0
+                    cand = np.flatnonzero(opt_swap < 0)
+                    if cand.size == 0:
+                        continue
 
-                        in_size = scores[in_rule][0]
-                        new_tp = count_and(uncovered_pos_after_drop, pos_coverage[in_rule])
-                        optimistic_swap_delta = drop_delta + in_size - new_tp
-                        if optimistic_swap_delta >= best_swap_delta:
-                            continue
+                    if w_neg:
+                        un_after = nn1 | un_out
+                        new_fp = np.bitwise_count(neg_mat[cand] & un_after).sum(axis=1, dtype=np.int32)
+                        swap_deltas = opt_swap[cand] + new_fp
+                    else:
+                        swap_deltas = opt_swap[cand]
 
-                        new_fp = count_and(uncovered_neg_after_drop, neg_coverage[in_rule])
-                        swap_delta = optimistic_swap_delta + new_fp
-                        if swap_delta < best_swap_delta:
-                            best_in_rule = in_rule
-                            best_swap_delta = swap_delta
-
-                    if best_in_rule is not None:
-                        selected_rules.remove(out_rule)
-                        selected_rules.add(best_in_rule)
+                    bi = int(np.argmin(swap_deltas))
+                    if swap_deltas[bi] < 0:
+                        in_idx = int(cand[bi])
+                        selected.remove(out_idx)
+                        sel_mask[out_idx] = False
+                        selected.add(in_idx)
+                        sel_mask[in_idx] = True
                         swapped = True
                         break
 
@@ -1215,24 +1248,26 @@ class CombinerMDL:
                     continue
 
                 # 3. Greedy Fill: check if any new rule became beneficial after drops/swaps
-                filled_rules = greedy_fill(selected_rules)
-                if len(filled_rules) > len(selected_rules):
-                    selected_rules = filled_rules
+                filled = greedy_fill(selected)
+                if len(filled) > len(selected):
+                    selected = filled
+                    sel_mask[:] = False
+                    sel_mask[list(selected)] = True
                     continue
 
-                return selected_rules
+                return selected
 
-        best_rules = set()
+        best_idxs = set()
         best_eval = (num_pos + 1, 0, 0, num_pos, 0)  # (mdl, total_size, tp, fn, fp)
 
-        def record_if_better(candidate_rules):
+        def record_if_better(candidate_idxs):
             """Update global best on strictly lower true MDL (tie-break on fewer rules)."""
-            nonlocal best_rules, best_eval
-            candidate_eval = evaluate_mdl(candidate_rules)
+            nonlocal best_idxs, best_eval
+            candidate_eval = evaluate_mdl(candidate_idxs)
             if candidate_eval[0] < best_eval[0] or (
-                candidate_eval[0] == best_eval[0] and len(candidate_rules) < len(best_rules)
+                candidate_eval[0] == best_eval[0] and len(candidate_idxs) < len(best_idxs)
             ):
-                best_rules = candidate_rules
+                best_idxs = candidate_idxs
                 best_eval = candidate_eval
                 return True
             return False
@@ -1243,13 +1278,13 @@ class CombinerMDL:
         # Seed 2: warm-start from previous best hypothesis if its rules remain in the pool
         if self.state.best_hypothesis:
             prev_rule_hashes = {hash(r) for r in self.state.best_hypothesis}
-            prev_best_rules = [
-                rule_hash for rule_hash in self.saved_progs
-                if rule_hash in min_possible_delta
+            prev_best_idxs = [
+                h_to_idx[rule_hash] for rule_hash in self.saved_progs
+                if rule_hash in h_to_idx
                 and hash(next(iter(self.prog_lookup[rule_hash]))) in prev_rule_hashes
             ]
-            if prev_best_rules:
-                record_if_better(local_descent(prev_best_rules))
+            if prev_best_idxs:
+                record_if_better(local_descent(prev_best_idxs))
 
         # Seed 3: FP-weighted greedy seeds suppress stacked over-general decoys during fill,
         # while local_descent and record_if_better always optimize true unweighted MDL
@@ -1263,8 +1298,8 @@ class CombinerMDL:
             return False
 
         prog = []
-        for rule_hash in best_rules:
-            for rule in self.prog_lookup[rule_hash]:
+        for idx in best_idxs:
+            for rule in self.prog_lookup[hashes[idx]]:
                 prog.append(rule)
 
         tn = num_neg - fp
