@@ -80,7 +80,7 @@ bad_body(P,A,Vars2):-
     head_pred(P,A),
     head_vars(A,Vars1),
     vars(A,Vars2),
-    Var1 != Var2,
+    Var1 < Var2,
     var_pos(Var1,Vars1,V1Pos1),
     var_pos(Var1,Vars2,V1Pos2),
     direction_(P,V1Pos1,in),
@@ -198,9 +198,11 @@ pred_arg_type(P,Pos,Type):-
     type(P,Types),
     type_pos(Types,Pos,Type).
 
+%% head vars are typed by the head rule below, so skip them here
 var_type(C,Var,Type):-
     body_literal(C,P,_,Vars),
     var_pos(Var,Vars,Pos),
+    not is_head_var(Var),
     pred_arg_type(P,Pos,Type).
 
 var_type(C,Var,Type):-
@@ -237,10 +239,10 @@ num_in_args(P,N):-
     #count{Pos : direction_(P,Pos,in)} == N.
 
 %% VAR SAFE IF HEAD INPUT VAR
-safe_bvar(Rule,Var):-
-    head_literal(Rule,P,_,Vars),
-    var_pos(Var,Vars,Pos),
-    direction_(P,Pos,in).
+%% static as every clause has the same head and safe_bvar(Rule,_) is only read when clause(Rule) holds
+safe_bvar(0..N-1,Var):-
+    max_clauses(N),
+    deffo_safe(Var).
 
 %% VAR SAFE IF A OUTPUT VAR
 safe_bvar(Rule,Var):-
