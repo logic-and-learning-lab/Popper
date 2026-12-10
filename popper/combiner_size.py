@@ -80,46 +80,47 @@ class CombinerSize:
         self.proven = False
 
     def add_prog(self, prog, prog_size, test_result):
-        state = self.state
-        pos_covered = test_result.pos_covered
-        
-        self.filter_combine_programs(prog_size, pos_covered)
-
-        # UPDATE STATE
-        # MOVE SOMEWHERE ELSE LATER
-        if state.min_size is None:
-            state.min_size = prog_size
-
-        k = hash(prog)
-        state.success_sets[pos_covered] = prog_size
-        state.success_sets_version += 1
-        self.success_sets_aux[pos_covered] = k
-        self.coverage_pos[k] = pos_covered
-        self.prog_lookup[k] = prog
-
-        self.to_combine.add(k)
-
-        if state.solution_found:
-            return False
-        
-        if any_and(state.uncovered, pos_covered):
-            if state.best_hypothesis:
-                new_hypothesis = state.best_hypothesis | prog
-            else:
-                new_hypothesis = prog
-            if self.settings.recursion_enabled and prog_is_recursive(new_hypothesis) and self.tester.test_prog_inconsistent(new_hypothesis):
-                return False
-            state.uncovered &= ~pos_covered
-            fn = state.uncovered.count(1)
-            tp = self.tester.num_pos - fn
-            new_hypothesis_size = calc_prog_size(new_hypothesis)
-            conf_matrix = (tp, fn, self.tester.num_neg, 0)
-            update_best_hypothesis(self.settings, self.state, new_hypothesis, new_hypothesis_size, conf_matrix)
-
-            if fn == 0:
-                self._combine(False)
-                return True
+        should_combine = False
+        with stats.duration('add_prog'):
+            state = self.state
+            pos_covered = test_result.pos_covered
             
+            self.filter_combine_programs(prog_size, pos_covered)
+
+            # UPDATE STATE
+            # MOVE SOMEWHERE ELSE LATER
+            if state.min_size is None:
+                state.min_size = prog_size
+
+            k = hash(prog)
+            state.success_sets[pos_covered] = prog_size
+            state.success_sets_version += 1
+            self.success_sets_aux[pos_covered] = k
+            self.coverage_pos[k] = pos_covered
+            self.prog_lookup[k] = prog
+
+            self.to_combine.add(k)
+
+            if not state.solution_found and any_and(state.uncovered, pos_covered):
+                if state.best_hypothesis:
+                    new_hypothesis = state.best_hypothesis | prog
+                else:
+                    new_hypothesis = prog
+                if not (self.settings.recursion_enabled and prog_is_recursive(new_hypothesis) and self.tester.test_prog_inconsistent(new_hypothesis)):
+                    state.uncovered &= ~pos_covered
+                    fn = state.uncovered.count(1)
+                    tp = self.tester.num_pos - fn
+                    new_hypothesis_size = calc_prog_size(new_hypothesis)
+                    conf_matrix = (tp, fn, self.tester.num_neg, 0)
+                    update_best_hypothesis(self.settings, self.state, new_hypothesis, new_hypothesis_size, conf_matrix)
+
+                    if fn == 0:
+                        should_combine = True
+
+        if should_combine:
+            self._combine(False)
+            return True
+
         return False
 
     def _combine(self, last_combine_stage):

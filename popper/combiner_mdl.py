@@ -108,13 +108,14 @@ class CombinerMDL:
         self._ss_buckets = []
 
     def add_prog(self, prog, prog_size, test_result):
-        if self.decide_whether_to_combine(prog, prog_size, test_result):
-            state = self.state
-            
-            # MOVE SOMEWHERE ELSE LATER
-            if state.min_size is None:
-                state.min_size = prog_size
-            self.to_combine.add(hash(prog))
+        with stats.duration('add_prog'):
+            if self.decide_whether_to_combine(prog, prog_size, test_result):
+                state = self.state
+                
+                # MOVE SOMEWHERE ELSE LATER
+                if state.min_size is None:
+                    state.min_size = prog_size
+                self.to_combine.add(hash(prog))
 
     def _remove_prog(self, prog_hash):
         if prog_hash in self.saved_progs:

@@ -343,7 +343,8 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
         # A known rule w can replace any specialisation of this rule whose size is at least size(w) + fp(w) + the positives of this rule that w misses
         if not add_spec and len(prog) == 1 and not (settings.recursion_enabled or settings.pi_enabled):
             max_rule_size = min(settings.max_body + 1, state.max_literals)
-            spec_size_ = combine_helper.best_pool_spec_bound(pos_covered, tp, orig_spec_size_, max_rule_size)
+            with stats.duration('spec_bound'):
+                spec_size_ = combine_helper.best_pool_spec_bound(pos_covered, tp, orig_spec_size_, max_rule_size)
         if spec_size_ <= prog_size:
             add_spec = True
             if spec_size_ < orig_spec_size_:

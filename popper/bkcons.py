@@ -514,33 +514,34 @@ def find_type_unreachable_relations(settings):
 
 def get_bk_cons(settings, tester):
     """Main function to gather all BK-derived constraints."""
-    logger.info(f'Finding pointless rules')
-    pointless = settings.pointless = tester.find_pointless_relations()
-    for p, a in pointless:
-        logger.info(f'Pointless relation: {p}/{a}')
-    # Remove type-unreachable predicates by the same route as pointless ones
-    unreachable = find_type_unreachable_relations(settings) - pointless
-    for p, a in sorted(unreachable):
-        logger.info(f'Type-unreachable relation: {p}/{a}')
-    pointless |= unreachable
-    for p, a in pointless:
-        settings.body_preds.remove((p, a))
+    with stats.duration('load bkcons'):
+        logger.info(f'Finding pointless rules')
+        pointless = settings.pointless = tester.find_pointless_relations()
+        for p, a in pointless:
+            logger.info(f'Pointless relation: {p}/{a}')
+        # Remove type-unreachable predicates by the same route as pointless ones
+        unreachable = find_type_unreachable_relations(settings) - pointless
+        for p, a in sorted(unreachable):
+            logger.info(f'Type-unreachable relation: {p}/{a}')
+        pointless |= unreachable
+        for p, a in pointless:
+            settings.body_preds.remove((p, a))
 
-    base_solver = clingo.Control(['-Wnone'], logger=lambda code, msg: None)
-    try:
-        base_solver.load(str(settings.bk_file))
-        base_solver.ground([('base', [])])
-    except Exception:
-        logger.info('Loading recalls FAILURE')
-        settings.datalog = False
-        return []
+        base_solver = clingo.Control(['-Wnone'], logger=lambda code, msg: None)
+        try:
+            base_solver.load(str(settings.bk_file))
+            base_solver.ground([('base', [])])
+        except Exception:
+            logger.info('Loading recalls FAILURE')
+            settings.datalog = False
+            return []
 
-    settings.datalog = True
-    bkcons = []
+        settings.datalog = True
+        bkcons = []
 
-    # Read the body predicates' ground atoms once. The recall, type, and property
-    # checks all use them.
-    atoms = read_body_atoms(settings, base_solver)
+        # Read the body predicates' ground atoms once. The recall, type, and property
+        # checks all use them.
+        atoms = read_body_atoms(settings, base_solver)
 
     logger.info(f'Loading recalls')
     with stats.duration('recalls'):
@@ -549,18 +550,18 @@ def get_bk_cons(settings, tester):
         logger.debug(f'recall: {x}')
     bkcons.extend(recalls_cons)
 
-    singletons = deduce_non_singletons(settings, base_solver)
-    for x in singletons:
-        logger.debug(f'singletons {x}')
-    bkcons.extend(singletons)
-
-    type_cons = deduce_type_cons(settings, atoms)
-    for x in type_cons:
-        logger.debug(f'type_con {x}')
-    bkcons.extend(type_cons)
-
     logger.info(f'Loading BK cons')
     with stats.duration('bkcons'):
+        singletons = deduce_non_singletons(settings, base_solver)
+        for x in singletons:
+            logger.debug(f'singletons {x}')
+        bkcons.extend(singletons)
+
+        type_cons = deduce_type_cons(settings, atoms)
+        for x in type_cons:
+            logger.debug(f'type_con {x}')
+        bkcons.extend(type_cons)
+
         results = deduce_bk_props(settings, atoms)
         bkcons.extend(results)
 
