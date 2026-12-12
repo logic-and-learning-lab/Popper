@@ -19,6 +19,7 @@ from bitarray import bitarray
 from bitarray.util import zeros, ones, count_and, any_and
 from . util import prog_is_recursive, prog_has_invention, calc_prog_size, reduce_prog, calc_rule_size
 from . state import update_best_hypothesis
+from . _combiner_accel import ils_upper_bound_cython
 
 POS_EXAMPLE_WEIGHT = 1
 NEG_EXAMPLE_WEIGHT = 1
@@ -1043,274 +1044,31 @@ class CombinerMDL:
         best_prog = [ruleid_to_rule[k] for k in best_prog]
         return best_prog, best_fn + best_fp + best_size
 
+    # Finds a low-MDL subset of pool rules by multi-start greedy search and local descent (implemented in _combiner_accel.pyx)
+    # Lowering the best MDL early tightens generator pruning and lets Filter 0 discard costly pool rules before the exact solve
+    # Adding a rule r to a hypothesis changes MDL by size(r) + new_fp - new_tp >= size(r) - tp(r), where new_tp and new_fp count examples r covers that no selected rule covers yet
+    # Any rule with size(r) - tp(r) >= 0 can therefore never improve MDL and is ignored
+    #
+    # Each run builds a candidate hypothesis with greedy fill and then refines it with local descent on true MDL (size + fn + fp):
+    #   1. Greedy fill(fp_weight): repeatedly add the rule minimising size(r) + fp_weight * new_fp - new_tp while negative
+    #   2. Local descent: repeat until no step applies:
+    #      - 1-drop: remove the selected rule with the most negative (-size(r) - unique_fp + unique_tp), accepting 0-cost drops (<= 0) to shrink the hypothesis and open room for swaps
+    #      - 1-for-1 swap: for the first selected rule where a replacement strictly lowers MDL, apply the best replacement
+    #      - Greedy fill(1): add any rules that became beneficial after drops or swaps
+    #
+    # Runs five starting seeds and keeps the lowest-MDL result (breaking ties on fewer rules):
+    #   - Seed 1: greedy fill(1) + local descent
+    #   - Seed 2: warm-start local descent from the rules of best_hypothesis still in the pool
+    #   - Seeds 3-5: greedy fill(fp_weight) for fp_weight in (2, 3, 4) + unweighted local descent
+    # Higher fp_weight suppresses over-general decoy rules during construction
+    # For instance, a size-3 rule with 40 positives and 25 negatives scores 3 + 25 - 40 = -12, beating two clean size-4 rules of 15 positives each (-11) and blocking both, whereas fp_weight = 2 scores it 3 + 50 - 40 = +13 and picks the clean rules
     def ils_upper_bound(self):
-        """Find a low-MDL subset of saved rules using multi-start local search.
-
-        Combines:
-          1. Greedy Fill (vectorized NumPy bitwise_count with lazy FP counting)
-          2. Local Descent: 1-Drop, 1-for-1 Swap, and Greedy Fill to a local minimum
-          3. Warm-start from the previous best hypothesis + FP-weighted initial seeds
-             (suppresses over-general decoy rules)
-        """
-        num_pos = self.tester.num_pos
-        num_neg = self.tester.num_neg
-        pos_coverage = self.coverage_pos
-        neg_coverage = self.coverage_neg
-        scores = self.scores
-
-        # Adding a rule changes MDL by: size + new_fp - new_tp >= size - tp.
-        # Any rule with size - tp >= 0 can never improve MDL, so filter it out.
-        # Sorting ascending by this lower bound lets swap scans slice a prefix via searchsorted.
-        items = []
-        for rule_hash in self.saved_progs:
-            rule_size, rule_tp, _ = scores[rule_hash]
-            lower_bound = rule_size - rule_tp
-            if lower_bound < 0:
-                items.append((lower_bound, rule_size, rule_hash))
-
-        if not items:
+        res = ils_upper_bound_cython(self)
+        if res is None:
             return False
-        items.sort(key=itemgetter(0))
-
-        M = len(items)
-        pos_bytes = (num_pos + 7) // 8
-        neg_bytes = (num_neg + 7) // 8
-        w_pos = (pos_bytes + ((-pos_bytes) % 8)) // 8
-        w_neg = (neg_bytes + ((-neg_bytes) % 8)) // 8
-
-        lb_arr = np.empty(M, dtype=np.int32)
-        sz_arr = np.empty(M, dtype=np.int32)
-        hashes = [None] * M
-        h_to_idx = {}
-
-        # Pack bitarrays into contiguous (M, W) uint64 matrices (zero-padded tail bits)
-        pos_stride = w_pos * 8
-        neg_stride = w_neg * 8
-        pos_buf = bytearray(M * pos_stride)
-        neg_buf = bytearray(M * neg_stride) if w_neg else None
-
-        for i, (lb, sz, rule_hash) in enumerate(items):
-            lb_arr[i] = lb
-            sz_arr[i] = sz
-            hashes[i] = rule_hash
-            h_to_idx[rule_hash] = i
-            pb = pos_coverage[rule_hash].tobytes()
-            pos_buf[i * pos_stride : i * pos_stride + len(pb)] = pb
-            if w_neg:
-                nb = neg_coverage[rule_hash].tobytes()
-                neg_buf[i * neg_stride : i * neg_stride + len(nb)] = nb
-
-        pos_mat = np.frombuffer(pos_buf, dtype=np.uint64).reshape(M, w_pos)
-        neg_mat = np.frombuffer(neg_buf, dtype=np.uint64).reshape(M, w_neg) if w_neg else None
-        min_global_lb = int(lb_arr[0])
-
-        def compute_coverage_counts(selected_idxs):
-            """Return uint64 masks of examples covered by >=1 rule and by >=2 rules."""
-            p1 = np.zeros(w_pos, dtype=np.uint64)
-            p2 = np.zeros(w_pos, dtype=np.uint64)
-            n1 = np.zeros(w_neg, dtype=np.uint64) if w_neg else None
-            n2 = np.zeros(w_neg, dtype=np.uint64) if w_neg else None
-            for idx in selected_idxs:
-                p = pos_mat[idx]
-                p2 |= p1 & p
-                p1 |= p
-                if w_neg:
-                    n = neg_mat[idx]
-                    n2 |= n1 & n
-                    n1 |= n
-            return p1, p2, n1, n2
-
-        def evaluate_mdl(selected_idxs):
-            """Compute exact (mdl, total_size, tp, fn, fp) for a set of rule indices."""
-            p1 = np.zeros(w_pos, dtype=np.uint64)
-            n1 = np.zeros(w_neg, dtype=np.uint64) if w_neg else None
-            total_size = 0
-            for idx in selected_idxs:
-                total_size += int(sz_arr[idx])
-                p1 |= pos_mat[idx]
-                if w_neg:
-                    n1 |= neg_mat[idx]
-            tp = int(np.bitwise_count(p1).sum())
-            fp = int(np.bitwise_count(n1).sum()) if w_neg else 0
-            fn = num_pos - tp
-            return int(total_size + fp + fn), total_size, tp, fn, fp
-
-        def greedy_fill(initial_idxs, fp_weight=1):
-            """Greedily add rules while (size + fp_weight * new_fp - new_tp) < 0."""
-            selected = set(initial_idxs)
-            sel_mask = np.zeros(M, dtype=bool)
-            if selected:
-                sel_mask[list(selected)] = True
-            p1, _, n1, _ = compute_coverage_counts(selected)
-
-            while True:
-                up = ~p1
-                new_tp = np.bitwise_count(pos_mat & up).sum(axis=1, dtype=np.int32)
-                opt_delta = sz_arr - new_tp
-                opt_delta[sel_mask] = 0
-                cand = np.flatnonzero(opt_delta < 0)
-                if cand.size == 0:
-                    break
-
-                if w_neg:
-                    new_fp = np.bitwise_count(neg_mat[cand] & ~n1).sum(axis=1, dtype=np.int32)
-                    deltas = opt_delta[cand] + fp_weight * new_fp
-                else:
-                    deltas = opt_delta[cand]
-
-                bi = int(np.argmin(deltas))
-                if deltas[bi] >= 0:
-                    break
-                best_idx = int(cand[bi])
-                selected.add(best_idx)
-                sel_mask[best_idx] = True
-                p1 |= pos_mat[best_idx]
-                if w_neg:
-                    n1 |= neg_mat[best_idx]
-
-            return selected
-
-        def local_descent(initial_idxs):
-            """Descend to a local minimum via 1-Drop, 1-for-1 Swap, and Greedy Fill."""
-            selected = set(initial_idxs)
-            sel_mask = np.zeros(M, dtype=bool)
-            if selected:
-                sel_mask[list(selected)] = True
-
-            while True:
-                p1, p2, n1, n2 = compute_coverage_counts(selected)
-                np2 = ~p2
-                nn2 = ~n2 if w_neg else None
-
-                # 1. 1-Drop: dropping a rule saves its size and unique FPs, but loses unique TPs.
-                # Accept 0-cost drops (<= 0) to shrink |selected| and open room for swaps.
-                best_drop_idx = None
-                best_drop_delta = 1
-                for idx in selected:
-                    unique_tp = int(np.bitwise_count(pos_mat[idx] & np2).sum())
-                    unique_fp = int(np.bitwise_count(neg_mat[idx] & nn2).sum()) if w_neg else 0
-                    drop_delta = -int(sz_arr[idx]) - unique_fp + unique_tp
-                    if drop_delta < best_drop_delta:
-                        best_drop_idx = idx
-                        best_drop_delta = drop_delta
-
-                if best_drop_delta <= 0:
-                    selected.remove(best_drop_idx)
-                    sel_mask[best_drop_idx] = False
-                    continue
-
-                # 2. 1-for-1 Swap: apply the best replacement for the first improving out_idx.
-                np1 = ~p1
-                nn1 = ~n1 if w_neg else None
-                swapped = False
-
-                for out_idx in list(selected):
-                    up_out = pos_mat[out_idx] & np2
-                    un_out = neg_mat[out_idx] & nn2 if w_neg else None
-                    utp_out = int(np.bitwise_count(up_out).sum())
-                    ufp_out = int(np.bitwise_count(un_out).sum()) if w_neg else 0
-                    drop_delta = -int(sz_arr[out_idx]) - ufp_out + utp_out
-
-                    if drop_delta + min_global_lb >= 0:
-                        continue
-
-                    hi = int(np.searchsorted(lb_arr, -drop_delta, side='left'))
-                    if hi == 0:
-                        continue
-
-                    up_after = np1 | up_out
-                    new_tp = np.bitwise_count(pos_mat[:hi] & up_after).sum(axis=1, dtype=np.int32)
-                    opt_swap = drop_delta + sz_arr[:hi] - new_tp
-                    opt_swap[sel_mask[:hi]] = 0
-                    cand = np.flatnonzero(opt_swap < 0)
-                    if cand.size == 0:
-                        continue
-
-                    if w_neg:
-                        un_after = nn1 | un_out
-                        new_fp = np.bitwise_count(neg_mat[cand] & un_after).sum(axis=1, dtype=np.int32)
-                        swap_deltas = opt_swap[cand] + new_fp
-                    else:
-                        swap_deltas = opt_swap[cand]
-
-                    bi = int(np.argmin(swap_deltas))
-                    if swap_deltas[bi] < 0:
-                        in_idx = int(cand[bi])
-                        selected.remove(out_idx)
-                        sel_mask[out_idx] = False
-                        selected.add(in_idx)
-                        sel_mask[in_idx] = True
-                        swapped = True
-                        break
-
-                if swapped:
-                    continue
-
-                # 3. Greedy Fill: check if any new rule became beneficial after drops/swaps
-                filled = greedy_fill(selected)
-                if len(filled) > len(selected):
-                    selected = filled
-                    sel_mask[:] = False
-                    sel_mask[list(selected)] = True
-                    continue
-
-                return selected
-
-        best_idxs = set()
-        best_eval = (num_pos + 1, 0, 0, num_pos, 0)  # (mdl, total_size, tp, fn, fp)
-
-        def record_if_better(candidate_idxs):
-            """Update global best on strictly lower true MDL (tie-break on fewer rules)."""
-            nonlocal best_idxs, best_eval
-            candidate_eval = evaluate_mdl(candidate_idxs)
-            if candidate_eval[0] < best_eval[0] or (
-                candidate_eval[0] == best_eval[0] and len(candidate_idxs) < len(best_idxs)
-            ):
-                best_idxs = candidate_idxs
-                best_eval = candidate_eval
-                return True
-            return False
-
-        # Seed 1: standard forward greedy + local descent
-        record_if_better(local_descent(greedy_fill(())))
-
-        # Seed 2: warm-start from previous best hypothesis if its rules remain in the pool
-        if self.state.best_hypothesis:
-            prev_rule_hashes = {hash(r) for r in self.state.best_hypothesis}
-            prev_best_idxs = [
-                h_to_idx[rule_hash] for rule_hash in self.saved_progs
-                if rule_hash in h_to_idx
-                and hash(next(iter(self.prog_lookup[rule_hash]))) in prev_rule_hashes
-            ]
-            if prev_best_idxs:
-                record_if_better(local_descent(prev_best_idxs))
-
-        # Seed 3: FP-weighted greedy seeds suppress stacked over-general decoys during fill,
-        # while local_descent and record_if_better always optimize true unweighted MDL
-        for fp_weight in (2, 3, 4):
-            record_if_better(local_descent(greedy_fill((), fp_weight=fp_weight)))
-
-        prog_mdl, total_size, tp, fn, fp = best_eval
-        mdl_limit = self.state.best_hypothesis_mdl if self.state.best_hypothesis_mdl else float('inf')
-
-        if prog_mdl >= mdl_limit:
-            return False
-
-        prog = []
-        for idx in best_idxs:
-            for rule in self.prog_lookup[hashes[idx]]:
-                prog.append(rule)
-
-        tn = num_neg - fp
-        update_best_hypothesis(
-            self.settings,
-            self.state,
-            prog,
-            total_size,
-            (tp, fn, tn, fp),
-        )
+        prog, total_size, conf_matrix, prog_mdl = res
+        update_best_hypothesis(self.settings, self.state, prog, total_size, conf_matrix)
         logger.info(f'New bound from ILS search: {prog_mdl}')
-
         return True
 
     def update_best_prog(self, last_combine_stage=False):
