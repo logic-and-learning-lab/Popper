@@ -71,6 +71,21 @@ class Tester():
     def parse_body(self, body):
         return self.parse_rule((None, body))[1]
 
+    @lru_cache(50_000)
+    def _body_info(self, body):
+        # Cache the ordered literal strings, full joined body, and the earliest
+        # literal index that binds each variable so is_neg_reducible can place
+        # `\+ literal` right after all of its arguments become ground.
+        _, ordered_body = order_rule((None, body), self.settings)
+        literal_strs = tuple(format_literal_janus(lit) for lit in ordered_body)
+        full_body_str = ','.join(literal_strs)
+        var_first_bound_pos = {}
+        for idx, lit in enumerate(ordered_body):
+            for var in lit.arguments:
+                if var not in var_first_bound_pos:
+                    var_first_bound_pos[var] = idx
+        return literal_strs, full_body_str, var_first_bound_pos
+
     def __init__(self, settings, state):
         self.settings = settings
         self.state = state
@@ -369,10 +384,34 @@ class Tester():
     # tries to determine whether literal is implied by body for the negative examples
     # AC: we do not cache as we can never see body + neg_literal again
     def is_neg_reducible(self, body, literal):
-        body_str = self.parse_body(body.union(self.neg_literal_set))
+        full_body = body.union(self.neg_literal_set)
         literal_str = format_literal_janus(literal)
-        q = f'{body_str}, \\+ {literal_str}'
-        return not bool_query(q)
+
+        # only called on datalog tasks, so vars are ground once bound and `\+ literal` can move earlier
+        literal_strs, full_body_str, var_first_bound_pos = self._body_info(full_body)
+
+        # Find the earliest insertion point after all arguments of `literal` are bound.
+        num_literals = len(literal_strs)
+        insert_pos = 0
+        for var in literal.arguments:
+            first_pos = var_first_bound_pos.get(var)
+            if first_pos is None:
+                # Variable is not bound by the body; keep `\+ literal` at the end.
+                insert_pos = num_literals
+                break
+            if first_pos + 1 > insert_pos:
+                insert_pos = first_pos + 1
+
+        if insert_pos >= num_literals:
+            query = f'{full_body_str}, \\+ {literal_str}'
+        elif insert_pos == 0:
+            query = f'\\+ {literal_str}, {full_body_str}'
+        else:
+            prefix = ','.join(literal_strs[:insert_pos])
+            suffix = ','.join(literal_strs[insert_pos:])
+            query = f'{prefix}, \\+ {literal_str}, {suffix}'
+
+        return not bool_query(query)
 
     # called by the allsat code
     # checks whether a literal is implied by the body
