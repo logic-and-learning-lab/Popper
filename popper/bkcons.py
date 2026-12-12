@@ -575,7 +575,6 @@ def find_safe_pointless_universal(settings, base_solver, atoms, dom, univ):
     """
     if (
         not univ
-        or settings.all_opt
         or settings.has_directions
         or settings.non_datalog_flag
         or settings.recursion_enabled
