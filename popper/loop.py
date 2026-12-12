@@ -74,6 +74,11 @@ def popper(settings):
         prog_size = calc_prog_size(prog)
         size_change = check_size_change(state, prog_size)
 
+        # Noisy rec/PI: mdl >= size and sizes only grow, so nothing from here can beat the incumbent
+        # (the generator checks max_literals only at stage start, and it is still 1000 before a first hypothesis)
+        if noisy and not settings.single_solve and prog_size > state.best_hypothesis_mdl:
+            break
+
         # TEST
         with stats.duration('test'):
             test_result = test_prog(prog, prog_size, subsumer)

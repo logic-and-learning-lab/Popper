@@ -242,7 +242,8 @@ class Tester():
                     # Negatives may already be covered by other selected rules.
                     # Only the incumbent gives a context-independent FP cutoff.
                     max_k_neg2 = self.state.best_hypothesis_mdl - prog_size
-                    max_k_neg = max(max_k_neg1, max_k_neg2)
+                    # at prog_size == best mdl only a perfect rule can tie, so stop at the first negative
+                    max_k_neg = max(1, max_k_neg1, max_k_neg2)
                     neg_covered = []
                     if self.num_neg > 0:
                         (rule,) = prog

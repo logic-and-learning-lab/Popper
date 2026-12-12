@@ -1,6 +1,6 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
 from libc.stdint cimport uint64_t, int32_t, uint8_t
-from libc.stdlib cimport malloc, calloc, free
+from libc.stdlib cimport malloc, calloc, realloc, free
 from libc.string cimport memcpy, memset
 from cpython.buffer cimport PyObject_GetBuffer, PyBuffer_Release, PyBUF_SIMPLE, Py_buffer
 from cpython.list cimport PyList_GET_ITEM
@@ -675,3 +675,508 @@ def ils_upper_bound_cython(object combiner):
         free(n1)
         free(n2)
         free(tmp_mask)
+
+
+cdef inline void _unpack_bitarray_u64(
+    object ba, uint64_t* out_words, Py_ssize_t W_eff, Py_ssize_t n_bytes, uint8_t tail_mask
+) except *:
+    cdef Py_buffer view
+    cdef Py_ssize_t cl
+    cdef uint8_t* dst_b = <uint8_t*>out_words
+    memset(out_words, 0, W_eff * sizeof(uint64_t))
+    if n_bytes <= 0:
+        return
+    PyObject_GetBuffer(ba, &view, PyBUF_SIMPLE)
+    cl = view.len if view.len <= n_bytes else n_bytes
+    if cl > 0:
+        memcpy(dst_b, view.buf, cl)
+        if cl == n_bytes:
+            dst_b[n_bytes - 1] &= tail_mask
+    PyBuffer_Release(&view)
+
+
+cdef struct _SpecBucket:
+    Py_ssize_t n_sorted
+    Py_ssize_t cap_sorted
+    Py_ssize_t n_buf
+    Py_ssize_t n_dead
+    int32_t* s_tp
+    int32_t* s_wid
+    uint64_t* s_cols     # word-major: [W_eff * cap_sorted]
+    int32_t b_tp[64]
+    int32_t b_wid[64]
+    uint64_t* b_cols     # word-major fixed 64-stride append buffer: [W_eff * 64]
+
+
+cdef void _spec_bucket_init(_SpecBucket* b, Py_ssize_t W_eff) except *:
+    b.n_sorted = 0
+    b.cap_sorted = 0
+    b.n_buf = 0
+    b.n_dead = 0
+    b.s_tp = NULL
+    b.s_wid = NULL
+    b.s_cols = NULL
+    b.b_cols = <uint64_t*>calloc(64 * W_eff, sizeof(uint64_t))
+    if b.b_cols == NULL:
+        raise MemoryError()
+
+
+cdef void _spec_bucket_free(_SpecBucket* b) noexcept nogil:
+    free(b.s_tp); b.s_tp = NULL
+    free(b.s_wid); b.s_wid = NULL
+    free(b.s_cols); b.s_cols = NULL
+    free(b.b_cols); b.b_cols = NULL
+
+
+cdef void _spec_bucket_flush(
+    _SpecBucket* b, const uint8_t* alive, Py_ssize_t W, Py_ssize_t W_eff
+) except *:
+    cdef Py_ssize_t i, j, w, n_b_live = 0, n_s_live, total, cap_s, new_cap
+    cdef Py_ssize_t ia, ib, out_i, tmp_ord
+    cdef int32_t key_tp
+    cdef Py_ssize_t b_ord[64]
+    cdef int32_t* new_tp = NULL
+    cdef int32_t* new_wid = NULL
+    cdef uint64_t* new_cols = NULL
+
+    for i in range(b.n_buf):
+        if alive[b.b_wid[i]]:
+            b_ord[n_b_live] = i
+            n_b_live += 1
+    for i in range(1, n_b_live):
+        tmp_ord = b_ord[i]
+        key_tp = b.b_tp[tmp_ord]
+        j = i - 1
+        while j >= 0 and b.b_tp[b_ord[j]] < key_tp:
+            b_ord[j + 1] = b_ord[j]
+            j -= 1
+        b_ord[j + 1] = tmp_ord
+
+    if b.n_dead == 0:
+        n_s_live = b.n_sorted
+    else:
+        n_s_live = 0
+        for i in range(b.n_sorted):
+            if alive[b.s_wid[i]]:
+                n_s_live += 1
+
+    total = n_s_live + n_b_live
+    if total == 0:
+        b.n_sorted = 0
+        b.n_buf = 0
+        b.n_dead = 0
+        return
+
+    if total <= b.cap_sorted:
+        cap_s = b.cap_sorted
+        with nogil:
+            if b.n_dead > 0:
+                out_i = 0
+                for i in range(b.n_sorted):
+                    if alive[b.s_wid[i]]:
+                        if out_i != i:
+                            b.s_tp[out_i] = b.s_tp[i]
+                            b.s_wid[out_i] = b.s_wid[i]
+                            for w in range(W):
+                                b.s_cols[w * cap_s + out_i] = b.s_cols[w * cap_s + i]
+                        out_i += 1
+
+            ia = n_s_live - 1
+            ib = n_b_live - 1
+            out_i = total - 1
+            while ib >= 0:
+                j = b_ord[ib]
+                if ia >= 0 and b.s_tp[ia] < b.b_tp[j]:
+                    b.s_tp[out_i] = b.s_tp[ia]
+                    b.s_wid[out_i] = b.s_wid[ia]
+                    for w in range(W):
+                        b.s_cols[w * cap_s + out_i] = b.s_cols[w * cap_s + ia]
+                    ia -= 1
+                else:
+                    b.s_tp[out_i] = b.b_tp[j]
+                    b.s_wid[out_i] = b.b_wid[j]
+                    for w in range(W):
+                        b.s_cols[w * cap_s + out_i] = b.b_cols[w * 64 + j]
+                    ib -= 1
+                out_i -= 1
+
+        b.n_sorted = total
+        b.n_buf = 0
+        b.n_dead = 0
+        return
+
+    new_cap = b.cap_sorted * 2 if b.cap_sorted * 2 >= total else (total + 64)
+    new_tp = <int32_t*>malloc(new_cap * sizeof(int32_t))
+    new_wid = <int32_t*>malloc(new_cap * sizeof(int32_t))
+    new_cols = <uint64_t*>malloc(W_eff * new_cap * sizeof(uint64_t))
+    if new_tp == NULL or new_wid == NULL or new_cols == NULL:
+        free(new_tp); free(new_wid); free(new_cols)
+        raise MemoryError()
+    if W == 0:
+        memset(new_cols, 0, new_cap * sizeof(uint64_t))
+
+    cap_s = b.cap_sorted
+    with nogil:
+        ia = 0
+        ib = 0
+        out_i = 0
+        while ia < b.n_sorted or ib < n_b_live:
+            while ia < b.n_sorted and not alive[b.s_wid[ia]]:
+                ia += 1
+            if ia < b.n_sorted and (ib >= n_b_live or b.s_tp[ia] >= b.b_tp[b_ord[ib]]):
+                new_tp[out_i] = b.s_tp[ia]
+                new_wid[out_i] = b.s_wid[ia]
+                for w in range(W):
+                    new_cols[w * new_cap + out_i] = b.s_cols[w * cap_s + ia]
+                ia += 1
+                out_i += 1
+            elif ib < n_b_live:
+                j = b_ord[ib]
+                new_tp[out_i] = b.b_tp[j]
+                new_wid[out_i] = b.b_wid[j]
+                for w in range(W):
+                    new_cols[w * new_cap + out_i] = b.b_cols[w * 64 + j]
+                ib += 1
+                out_i += 1
+
+    free(b.s_tp)
+    free(b.s_wid)
+    free(b.s_cols)
+    b.s_tp = new_tp
+    b.s_wid = new_wid
+    b.s_cols = new_cols
+    b.cap_sorted = new_cap
+    b.n_sorted = out_i
+    b.n_buf = 0
+    b.n_dead = 0
+
+
+cdef inline int _scan_spec_block(
+    int b,
+    int tp,
+    int best_bound,
+    Py_ssize_t n_items,
+    Py_ssize_t col_stride,
+    const int32_t* tp_arr,
+    const int32_t* wid_arr,
+    const uint64_t* cols,
+    const uint8_t* alive,
+    Py_ssize_t w0,
+    uint64_t q0,
+    Py_ssize_t k_nz,
+    const Py_ssize_t* nz_idx,
+    const uint64_t* nz_mask,
+    bint is_sorted,
+    bint check_alive,
+) noexcept nogil:
+    cdef int max_missed = best_bound - b
+    cdef int min_tp = tp - max_missed + 1
+    cdef int missed
+    cdef Py_ssize_t i, p
+    cdef const uint64_t* col0 = cols + w0 * col_stride
+
+    for i in range(n_items):
+        if tp_arr[i] < min_tp:
+            if is_sorted:
+                break
+            continue
+        missed = __builtin_popcountll(q0 & (~col0[i]))
+        if missed >= max_missed:
+            continue
+        if check_alive and not alive[wid_arr[i]]:
+            continue
+        for p in range(1, k_nz):
+            missed += __builtin_popcountll(nz_mask[p] & (~cols[nz_idx[p] * col_stride + i]))
+            if missed >= max_missed:
+                break
+        if missed < max_missed:
+            best_bound = b + missed
+            max_missed = missed
+            if max_missed == 0:
+                break
+            min_tp = tp - max_missed + 1
+    return best_bound
+
+
+cdef class SpecPoolScanner:
+    """Columnar Cython witness scanner for CombinerMDL.best_pool_spec_bound.
+
+    Groups known clean and noisy rules by base = size(w) + fp(w) <= max_body + 1,
+    sorted descending by tp(w). Stores each bucket's positive coverage in columnar
+    64-bit words, checks the query's densest non-zero word first, and skips a witness
+    as soon as missed positives reach best_bound - base.
+    """
+    cdef int num_pos
+    cdef int max_base
+    cdef Py_ssize_t pos_bytes
+    cdef Py_ssize_t W
+    cdef Py_ssize_t W_eff
+    cdef bint endian_known
+    cdef bint pos_big
+    cdef uint8_t tail_mask
+    cdef object state
+    cdef long long ss_version
+
+    cdef dict clean_map        # pos_covered -> (int wid, int base)
+    cdef dict noisy_map        # prog_hash -> (int wid, int base)
+    cdef Py_ssize_t n_wids
+    cdef Py_ssize_t cap_wids
+    cdef uint8_t* alive
+    cdef _SpecBucket* buckets
+
+    cdef uint64_t* q_words
+    cdef Py_ssize_t* q_nz_idx
+    cdef uint64_t* q_nz_mask
+    cdef int* q_nz_pop
+
+    def __cinit__(self, int num_pos, int max_base, object state=None):
+        cdef int b
+        self.num_pos = num_pos
+        self.max_base = max_base
+        self.pos_bytes = (num_pos + 7) // 8
+        self.W = (self.pos_bytes + 7) // 8
+        self.W_eff = self.W if self.W > 0 else 1
+        self.endian_known = False
+        self.pos_big = True
+        self.tail_mask = 0xFF
+        self.state = state
+        self.ss_version = -1
+
+        self.clean_map = {}
+        self.noisy_map = {}
+        self.n_wids = 0
+        self.cap_wids = 256
+        self.alive = <uint8_t*>malloc(self.cap_wids * sizeof(uint8_t))
+        self.buckets = <_SpecBucket*>calloc(max_base + 1, sizeof(_SpecBucket))
+        self.q_words = <uint64_t*>malloc(self.W_eff * sizeof(uint64_t))
+        self.q_nz_idx = <Py_ssize_t*>malloc(self.W_eff * sizeof(Py_ssize_t))
+        self.q_nz_mask = <uint64_t*>malloc(self.W_eff * sizeof(uint64_t))
+        self.q_nz_pop = <int*>malloc(self.W_eff * sizeof(int))
+        if (
+            self.alive == NULL or self.buckets == NULL or self.q_words == NULL
+            or self.q_nz_idx == NULL or self.q_nz_mask == NULL or self.q_nz_pop == NULL
+        ):
+            raise MemoryError()
+        for b in range(1, max_base + 1):
+            _spec_bucket_init(&self.buckets[b], self.W_eff)
+        if state is not None:
+            self.sync_clean()
+
+    def __dealloc__(self):
+        cdef int b
+        if self.buckets != NULL:
+            for b in range(1, self.max_base + 1):
+                _spec_bucket_free(&self.buckets[b])
+            free(self.buckets)
+        free(self.alive)
+        free(self.q_words)
+        free(self.q_nz_idx)
+        free(self.q_nz_mask)
+        free(self.q_nz_pop)
+
+    cdef inline void _ensure_endian(self, object ba):
+        cdef object end_attr
+        if not self.endian_known:
+            end_attr = getattr(ba, "endian", "big")
+            self.pos_big = ((end_attr() if callable(end_attr) else end_attr) == "big")
+            self.tail_mask = _tail_byte_mask(self.num_pos, self.pos_big)
+            self.endian_known = True
+
+    cdef int32_t _new_wid(self) except -1:
+        cdef Py_ssize_t wid = self.n_wids
+        cdef Py_ssize_t new_cap
+        cdef uint8_t* p
+        if wid == self.cap_wids:
+            new_cap = self.cap_wids * 2
+            p = <uint8_t*>realloc(self.alive, new_cap * sizeof(uint8_t))
+            if p == NULL:
+                raise MemoryError()
+            self.alive = p
+            self.cap_wids = new_cap
+        self.alive[wid] = 1
+        self.n_wids = wid + 1
+        return <int32_t>wid
+
+    cdef void _insert_clean(self, object pos_ba, int prog_size, int tp_val) except *:
+        cdef object prev
+        cdef int32_t wid
+        cdef int old_b, pop = 0
+        cdef Py_ssize_t w, idx
+        cdef _SpecBucket* bkt
+        if prog_size > self.max_base or prog_size < 1:
+            return
+        prev = self.clean_map.get(pos_ba)
+        if prev is not None:
+            old_b = <int>prev[1]
+            if prog_size >= old_b:
+                return
+            self.alive[<int32_t>prev[0]] = 0
+            self.buckets[old_b].n_dead += 1
+        self._ensure_endian(pos_ba)
+        _unpack_bitarray_u64(pos_ba, self.q_words, self.W_eff, self.pos_bytes, self.tail_mask)
+        if tp_val < 0:
+            for w in range(self.W):
+                pop += __builtin_popcountll(self.q_words[w])
+            tp_val = pop
+        bkt = &self.buckets[prog_size]
+        if bkt.n_buf == 64:
+            _spec_bucket_flush(bkt, self.alive, self.W, self.W_eff)
+        wid = self._new_wid()
+        idx = bkt.n_buf
+        bkt.b_tp[idx] = tp_val
+        bkt.b_wid[idx] = wid
+        for w in range(self.W):
+            bkt.b_cols[w * 64 + idx] = self.q_words[w]
+        bkt.n_buf = idx + 1
+        self.clean_map[pos_ba] = (wid, prog_size)
+
+    cpdef void add_clean(
+        self, object pos_ba, int prog_size, int tp_val=-1, long long new_ss_version=-1
+    ):
+        if new_ss_version < 0:
+            self._insert_clean(pos_ba, prog_size, tp_val)
+        elif self.ss_version == new_ss_version - 1:
+            self._insert_clean(pos_ba, prog_size, tp_val)
+            self.ss_version = new_ss_version
+
+    cpdef void sync_clean(self):
+        cdef object pos_ba, sz_obj, pair
+        cdef dict success_sets
+        cdef long long target_ver
+        if self.state is None:
+            return
+        success_sets = <dict>self.state.success_sets
+        target_ver = <long long>self.state.success_sets_version
+        for pair in self.clean_map.values():
+            self.alive[<int32_t>pair[0]] = 0
+            self.buckets[<int>pair[1]].n_dead += 1
+        self.clean_map.clear()
+        for pos_ba, sz_obj in success_sets.items():
+            self._insert_clean(pos_ba, <int>sz_obj, -1)
+        self.ss_version = target_ver
+
+    cpdef void add_noisy(
+        self, object prog_hash, object pos_ba, int prog_size, int tp_val, int fp_val
+    ):
+        cdef int base = prog_size + fp_val
+        cdef object prev = self.noisy_map.pop(prog_hash, None)
+        cdef int32_t wid
+        cdef Py_ssize_t w, idx
+        cdef _SpecBucket* bkt
+        if prev is not None:
+            self.alive[<int32_t>prev[0]] = 0
+            self.buckets[<int>prev[1]].n_dead += 1
+        if fp_val <= 0 or base > self.max_base or base < 1:
+            return
+        self._ensure_endian(pos_ba)
+        _unpack_bitarray_u64(pos_ba, self.q_words, self.W_eff, self.pos_bytes, self.tail_mask)
+        bkt = &self.buckets[base]
+        if bkt.n_buf == 64:
+            _spec_bucket_flush(bkt, self.alive, self.W, self.W_eff)
+        wid = self._new_wid()
+        idx = bkt.n_buf
+        bkt.b_tp[idx] = tp_val
+        bkt.b_wid[idx] = wid
+        for w in range(self.W):
+            bkt.b_cols[w * 64 + idx] = self.q_words[w]
+        bkt.n_buf = idx + 1
+        self.noisy_map[prog_hash] = (wid, base)
+
+    cpdef void remove_prog(self, object prog_hash):
+        cdef object pair = self.noisy_map.pop(prog_hash, None)
+        if pair is None:
+            return
+        self.alive[<int32_t>pair[0]] = 0
+        self.buckets[<int>pair[1]].n_dead += 1
+
+    cpdef int query(
+        self,
+        object pos_covered,
+        int tp,
+        int current_bound,
+        int max_rule_size,
+    ):
+        cdef int best_bound = current_bound if current_bound < max_rule_size + 1 else max_rule_size + 1
+        cdef int max_b = best_bound - 1
+        cdef int b, pop
+        cdef Py_ssize_t w, k_nz = 0, j, w0
+        cdef uint64_t qw, q0
+        cdef _SpecBucket* buckets
+        cdef _SpecBucket* bkt
+        cdef uint64_t* q_words
+        cdef Py_ssize_t* nz_idx
+        cdef uint64_t* nz_mask
+        cdef int* nz_pop
+        cdef const uint8_t* alive
+
+        if self.state is not None and <long long>self.state.success_sets_version != self.ss_version:
+            self.sync_clean()
+
+        if max_b > self.max_base:
+            max_b = self.max_base
+        if max_b < 1:
+            return current_bound if best_bound > max_rule_size else best_bound
+
+        q_words = self.q_words
+        nz_idx = self.q_nz_idx
+        nz_mask = self.q_nz_mask
+        nz_pop = self.q_nz_pop
+
+        self._ensure_endian(pos_covered)
+        _unpack_bitarray_u64(pos_covered, q_words, self.W_eff, self.pos_bytes, self.tail_mask)
+
+        with nogil:
+            for w in range(self.W):
+                qw = q_words[w]
+                if qw != 0:
+                    pop = __builtin_popcountll(qw)
+                    j = k_nz
+                    while j > 0 and nz_pop[j - 1] < pop:
+                        nz_idx[j] = nz_idx[j - 1]
+                        nz_mask[j] = nz_mask[j - 1]
+                        nz_pop[j] = nz_pop[j - 1]
+                        j -= 1
+                    nz_idx[j] = w
+                    nz_mask[j] = qw
+                    nz_pop[j] = pop
+                    k_nz += 1
+
+        buckets = self.buckets
+        b = 1
+        while b < best_bound and b <= max_b:
+            bkt = &buckets[b]
+            if bkt.n_dead >= 64 and bkt.n_dead * 2 >= bkt.n_sorted + bkt.n_buf:
+                _spec_bucket_flush(bkt, self.alive, self.W, self.W_eff)
+            b += 1
+
+        alive = self.alive
+        with nogil:
+            w0 = nz_idx[0] if k_nz > 0 else 0
+            q0 = nz_mask[0] if k_nz > 0 else 0
+            b = 1
+            while b < best_bound and b <= max_b:
+                bkt = &buckets[b]
+                if bkt.n_sorted > 0:
+                    if bkt.n_dead == 0:
+                        best_bound = _scan_spec_block(
+                            b, tp, best_bound, bkt.n_sorted, bkt.cap_sorted,
+                            bkt.s_tp, bkt.s_wid, bkt.s_cols, alive,
+                            w0, q0, k_nz, nz_idx, nz_mask, True, False,
+                        )
+                    else:
+                        best_bound = _scan_spec_block(
+                            b, tp, best_bound, bkt.n_sorted, bkt.cap_sorted,
+                            bkt.s_tp, bkt.s_wid, bkt.s_cols, alive,
+                            w0, q0, k_nz, nz_idx, nz_mask, True, True,
+                        )
+                if bkt.n_buf > 0 and best_bound > b:
+                    best_bound = _scan_spec_block(
+                        b, tp, best_bound, bkt.n_buf, 64,
+                        bkt.b_tp, bkt.b_wid, bkt.b_cols, alive,
+                        w0, q0, k_nz, nz_idx, nz_mask, False, True,
+                    )
+                b += 1
+
+        if best_bound > max_rule_size:
+            return current_bound
+        return best_bound
