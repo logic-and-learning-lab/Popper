@@ -486,7 +486,15 @@ def check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned
 
     # check whether a rule contains an indiscriminate literal
     # https://arxiv.org/pdf/2502.01232
-    if not add_spec and not pruned_more_general and settings.datalog and not settings.recursion_enabled and has_neg:
+    if (
+        not add_spec
+        and not pruned_more_general
+        and settings.datalog
+        and not settings.recursion_enabled
+        and has_neg
+        # In noiseless mode, rules at max_body have no specialisations to prune
+        and (settings.noisy or any(len(body) < settings.max_body for _, body in prog))
+    ):
         with stats.duration('check_reducible2'):
             bad_prog = allsatcore_finder.check_neg_reducible(prog)
             if bad_prog:
