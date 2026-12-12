@@ -7,7 +7,6 @@
 # Learning MDL Logic Programs from Noisy Data. AAAI 2024: 10553-10561
 
 import heapq
-from operator import itemgetter
 import time
 import numpy as np
 from . import maxsat
@@ -19,7 +18,7 @@ from bitarray import bitarray
 from bitarray.util import zeros, ones, count_and, any_and
 from . util import prog_is_recursive, prog_has_invention, calc_prog_size, reduce_prog, calc_rule_size
 from . state import update_best_hypothesis
-from . _combiner_accel import ils_upper_bound_cython
+from . _combiner_accel import ils_upper_bound_cython, SpecPoolScanner
 
 POS_EXAMPLE_WEIGHT = 1
 NEG_EXAMPLE_WEIGHT = 1
@@ -189,14 +188,8 @@ class CombinerMDL:
         self._p1_witnesses = None
         self._p1_version = (-1, -1)
 
-        # Buckets for best_pool_spec_bound: noisy rules (fp > 0) indexed by
-        # base = size + fp <= max_body + 1, lazily sorted descending by tp
-        self._spec_max_base = settings.max_body + 1
-        self._spec_sorted = [[] for _ in range(self._spec_max_base + 1)]
-        self._spec_buf = [[] for _ in range(self._spec_max_base + 1)]
-        self._spec_dirty_removals = [0] * (self._spec_max_base + 1)
-        self._ss_version = -1
-        self._ss_buckets = []
+        # Witness index for best_pool_spec_bound
+        self._spec_scanner = SpecPoolScanner(tester.num_pos, settings.max_body + 1, state)
 
         # Dense per-size buckets for decide_whether_to_combine dominance checks
         pos_bytes = (tester.num_pos + 7) // 8
@@ -229,13 +222,9 @@ class CombinerMDL:
 
         self.state.success_sets_noise.discard((k_pos, k_neg))
 
-        size, _tp, fp = self.scores.pop(prog_hash)
+        del self.scores[prog_hash]
         del self.prog_lookup[prog_hash]
-
-        if fp > 0:
-            base = size + fp
-            if base <= self._spec_max_base:
-                self._spec_dirty_removals[base] += 1
+        self._spec_scanner.remove_prog(prog_hash)
 
         loc = self._dom_loc.pop(prog_hash, None)
         if loc is not None:
@@ -243,35 +232,6 @@ class CombinerMDL:
             moved = self._dom_buckets[size1].remove_at(idx)
             if moved is not None:
                 self._dom_loc[moved] = (size1, idx)
-
-    def _flush_spec_bucket(self, base):
-        buf = self._spec_buf[base]
-        sorted_list = self._spec_sorted[base]
-        if self._spec_dirty_removals[base]:
-            scores = self.scores
-            sorted_list = [e for e in sorted_list if e[2] in scores]
-            if buf:
-                buf = [e for e in buf if e[2] in scores]
-            self._spec_dirty_removals[base] = 0
-        if buf:
-            sorted_list.extend(buf)
-            sorted_list.sort(key=itemgetter(0), reverse=True)
-            self._spec_buf[base] = []
-        self._spec_sorted[base] = sorted_list
-
-    def _get_ss_buckets(self):
-        if self.state.success_sets_version != self._ss_version:
-            max_base = self._spec_max_base
-            buckets = [[] for _ in range(max_base + 1)]
-            for known_pos, known_size in self.state.success_sets.items():
-                if known_size <= max_base:
-                    buckets[known_size].append((known_pos.count(1), known_pos))
-            for bucket in buckets:
-                if len(bucket) > 1:
-                    bucket.sort(key=itemgetter(0), reverse=True)
-            self._ss_buckets = buckets
-            self._ss_version = self.state.success_sets_version
-        return self._ss_buckets
 
     # Returns the smallest size from which every specialisation of a new rule r can be pruned, given that r covers pos_covered (tp positives)
     # current_bound is the bound we already have for r and max_rule_size is the largest size a rule can have
@@ -283,85 +243,7 @@ class CombinerMDL:
     # So the bound is 3 + 1 + 1 = 5 and we prune every specialisation of r of size 5 or more
     # The swap may replace a perfect r' with an imperfect w of equal MDL, which is fine because we only need one optimal hypothesis
     def best_pool_spec_bound(self, pos_covered, tp, current_bound, max_rule_size):
-        # A bound above max_rule_size prunes nothing, so we only look for bounds up to max_rule_size
-        best_bound = current_bound if current_bound < max_rule_size + 1 else max_rule_size + 1
-        max_b = best_bound - 1
-        if max_b > self._spec_max_base:
-            max_b = self._spec_max_base
-
-        # A clean rule covers no negatives, so its bound is its size plus the positives of r it misses
-        if self.state.success_sets:
-            ss_buckets = self._get_ss_buckets()
-            base = 1
-            while base < best_bound and base <= max_b:
-                bucket = ss_buckets[base]
-                if bucket:
-                    min_tp = tp - (best_bound - base) + 1
-                    for known_tp, known_pos in bucket:
-                        if known_tp < min_tp:
-                            break
-                        bound = base + tp - count_and(pos_covered, known_pos)
-                        if bound < best_bound:
-                            best_bound = bound
-                            min_tp = tp - (best_bound - base) + 1
-                base += 1
-
-        # Noisy pool rules with base = known_size + known_fp < best_bound (clean rules are already checked above)
-        spec_sorted = self._spec_sorted
-        spec_buf = self._spec_buf
-        spec_dirty = self._spec_dirty_removals
-        scores = self.scores
-
-        base = 1
-        while base < best_bound and base <= max_b:
-            buf = spec_buf[base]
-            dirty = spec_dirty[base]
-            if len(buf) >= 64 or (dirty >= 64 and dirty * 2 >= len(spec_sorted[base]) + len(buf)):
-                self._flush_spec_bucket(base)
-                buf = spec_buf[base]
-                dirty = spec_dirty[base]
-
-            min_tp = tp - (best_bound - base) + 1
-            if dirty:
-                for known_tp, known_pos, h in spec_sorted[base]:
-                    if known_tp < min_tp:
-                        break
-                    if h not in scores:
-                        continue
-                    bound = base + tp - count_and(pos_covered, known_pos)
-                    if bound < best_bound:
-                        best_bound = bound
-                        min_tp = tp - (best_bound - base) + 1
-                if buf:
-                    for known_tp, known_pos, h in buf:
-                        if known_tp < min_tp or h not in scores:
-                            continue
-                        bound = base + tp - count_and(pos_covered, known_pos)
-                        if bound < best_bound:
-                            best_bound = bound
-                            min_tp = tp - (best_bound - base) + 1
-            else:
-                for known_tp, known_pos, _ in spec_sorted[base]:
-                    if known_tp < min_tp:
-                        break
-                    bound = base + tp - count_and(pos_covered, known_pos)
-                    if bound < best_bound:
-                        best_bound = bound
-                        min_tp = tp - (best_bound - base) + 1
-                if buf:
-                    for known_tp, known_pos, _ in buf:
-                        if known_tp < min_tp:
-                            continue
-                        bound = base + tp - count_and(pos_covered, known_pos)
-                        if bound < best_bound:
-                            best_bound = bound
-                            min_tp = tp - (best_bound - base) + 1
-            base += 1
-
-        # Nothing gave a usable bound, so return the bound we were given
-        if best_bound > max_rule_size:
-            return current_bound
-        return best_bound
+        return self._spec_scanner.query(pos_covered, tp, current_bound, max_rule_size)
 
     def combine(self, size_change, last_combine_stage=False):        
         
@@ -501,6 +383,14 @@ class CombinerMDL:
 
         return False, local_delete
 
+    def _record_clean(self, pos_covered, prog_size, tp):
+        ss = self.state.success_sets
+        if pos_covered in ss and ss[pos_covered] <= prog_size:
+            return
+        ss[pos_covered] = prog_size
+        self.state.success_sets_version += 1
+        self._spec_scanner.add_clean(pos_covered, prog_size, tp, self.state.success_sets_version)
+
     def decide_whether_to_combine(self, prog, prog_size, test_result):
         pos_covered, neg_covered = test_result.pos_covered, test_result.neg_covered
         tp, fp = test_result.tp, test_result.fp
@@ -518,9 +408,7 @@ class CombinerMDL:
         # Only delete old candidates if their replacement will be retained.
         if ignore_this_prog:
             if fp == 0:
-                if pos_covered not in self.state.success_sets or prog_size < self.state.success_sets[pos_covered]:
-                    self.state.success_sets[pos_covered] = prog_size
-                    self.state.success_sets_version += 1
+                self._record_clean(pos_covered, prog_size, tp)
             return False
 
         for k in local_delete:
@@ -542,13 +430,9 @@ class CombinerMDL:
         self._dom_loc[k] = (prog_size, idx)
 
         if fp == 0:
-            if pos_covered not in self.state.success_sets or prog_size < self.state.success_sets[pos_covered]:
-                self.state.success_sets[pos_covered] = prog_size
-                self.state.success_sets_version += 1
+            self._record_clean(pos_covered, prog_size, tp)
         else:
-            base = prog_size + fp
-            if base <= self._spec_max_base:
-                self._spec_buf[base].append((tp, pos_covered, k))
+            self._spec_scanner.add_noisy(k, pos_covered, prog_size, tp, fp)
 
         return True
 
