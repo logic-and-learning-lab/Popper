@@ -464,7 +464,7 @@ def check_recursive_redundancy(settings, tester, prog):
 
     return new_cons, add_gen
 
-def check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg, pos_covered=None, tp=-1):
+def check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg, pos_covered, tp):
     # check whether a rule contains an implied literal, .e.g even(A) -> int(A)
     # https://arxiv.org/pdf/2502.01232
 

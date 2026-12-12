@@ -111,8 +111,11 @@ cdef unsigned long long _canonicalise_rule_hash(object rule, int max_vars) excep
     return final_mix(mix_hash(h, body_hash))
 
 
+SIGNED_INT64_HASH = True
+
+
 def canonicalise_rule_hash_cython(rule, int max_vars):
-    return <long long>_canonicalise_rule_hash(rule, max_vars)
+    return _canonicalise_rule_hash(rule, max_vars)
 
 
 def canonicalise_prog_hash_cython(prog, int max_vars):

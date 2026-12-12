@@ -6,7 +6,16 @@ from . import logger
 from collections import defaultdict
 from typing import NamedTuple
 from functools import lru_cache
-from . _canonicalise_hash import canonicalise_prog_hash_cython as canonicalise_prog_hash  # noqa: F401 -- public re-export
+from . import _canonicalise_hash as _ch
+
+if getattr(_ch, 'SIGNED_INT64_HASH', False):
+    canonicalise_prog_hash = _ch.canonicalise_prog_hash_cython
+else:
+    _raw_canonicalise_prog_hash = _ch.canonicalise_prog_hash_cython
+
+    def canonicalise_prog_hash(prog, max_vars, _s=1 << 63, _m=1 << 64):
+        h = _raw_canonicalise_prog_hash(prog, max_vars)
+        return h if h < _s else h - _m
 
 class Literal(NamedTuple):
     predicate: str

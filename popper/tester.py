@@ -137,8 +137,9 @@ class Tester():
         self.pos_examples_ = ones(self.num_pos)
         self.empty_pos_covered = frozenbitarray(self.num_pos)
         self.empty_neg_covered = frozenbitarray(self.num_neg)
-        store_bitarrays = not (settings.noisy or settings.recursion_enabled or settings.pi_enabled)
-        self.cache = ProgCache(settings, state, self.num_pos, self.empty_pos_covered, store_bitarrays=store_bitarrays)
+        # In single-rule non-joiner noisy mode, cached positive bitarrays are never read back.
+        store_bitarrays = not (settings.noisy and settings.single_solve and not settings.joiner)
+        self.cache = ProgCache(settings.max_vars, self.num_pos, self.empty_pos_covered, store_bitarrays=store_bitarrays)
 
     def _pos_bits(self, pos_indices):
         if not pos_indices:
@@ -151,8 +152,10 @@ class Tester():
         subsumed = None
 
         if len(prog) > 1:
-            pos_covered = self.cache.get_pos(prog)
-            inc_cached = self.cache.get_inc(prog) if self.num_neg > 0 else False
+            if self.num_neg > 0:
+                pos_covered, inc_cached = self.cache.get_pos_and_inc(prog)
+            else:
+                pos_covered, inc_cached = self.cache.get_pos(prog), False
             need_pos = pos_covered is None
             need_neg = self.num_neg > 0 and inc_cached is None
             if need_pos or need_neg:

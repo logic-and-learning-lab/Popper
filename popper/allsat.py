@@ -11,7 +11,7 @@ class AllSatCoreFinder:
         self.tester = tester
         self.seen_progs = Int64Set()
 
-    def check_redundant_literal(self, prog, pos_covered=None, tp=-1):
+    def check_redundant_literal(self, prog, pos_covered, tp):
         if len(prog) > 1:
             return [], False
 
@@ -22,13 +22,13 @@ class AllSatCoreFinder:
             return [], False
 
         out = []
-        same_pos_as = self.tester.cache.same_pos_as
+        may_share_pos = self.tester.cache.may_share_pos
 
         # loop through each body literal
         for redundant_literal in body:
             new_body = body - {redundant_literal}
             # If dropping this literal changed positive coverage, it cannot be implied by the rest of the body
-            if pos_covered is not None and not same_pos_as(frozenset([(head, new_body)]), pos_covered, tp):
+            if not may_share_pos(frozenset([(head, new_body)]), pos_covered, tp):
                 continue
             allsat_cache, not_all_sat_cache = set(), set()
             out.extend(self.check_redundant_literal_aux(new_body, redundant_literal, allsat_cache, not_all_sat_cache, pruned_smaller=False))
