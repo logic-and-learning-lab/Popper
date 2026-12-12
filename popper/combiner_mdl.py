@@ -878,12 +878,11 @@ class CombinerMDL:
             if rules_covering_neg[j]:
                 model.AddBoolAnd([neg_rule_vars[k] for k in rules_covering_neg[j]]).OnlyEnforceIf(fp_vars[j].Not())
 
-        objective_terms = (
-            [rule_vars[k] * ruleid_to_size[k] for k in range(1, N + 1)]
-            + fn_vars
-            + fp_vars
+        total_mdl_expr = (
+            cp_model.LinearExpr.WeightedSum(list(rule_vars.values()), list(ruleid_to_size.values()))
+            + cp_model.LinearExpr.Sum(fn_vars)
+            + cp_model.LinearExpr.Sum(fp_vars)
         )
-        total_mdl_expr = cp_model.LinearExpr.Sum(objective_terms)
 
         return model, rule_vars, ruleid_to_rule, ruleid_to_size, ruleid_to_pos, ruleid_to_neg, total_mdl_expr
 
