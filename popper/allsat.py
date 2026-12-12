@@ -1,7 +1,7 @@
 # Code and idea from the paper: # Andrew Cropper, David M. Cerna: # Efficient rule induction by ignoring pointless rules. AAAI 2026.
 # allsay.py takes a rule and tries to identify literals implied by the other literals in the rule, e.g. in r = f(A):- int(A), even(A)  then even(A) implies int(A), so int(A) is redundant
 
-from popper.util import connected, has_valid_directions, canonicalise_prog_hash
+from popper.util import connected, has_valid_directions
 from cykhash import Int64Set
 
 
@@ -11,7 +11,7 @@ class AllSatCoreFinder:
         self.tester = tester
         self.seen_progs = Int64Set()
 
-    def check_redundant_literal(self, prog):
+    def check_redundant_literal(self, prog, pos_covered=None, tp=-1):
         if len(prog) > 1:
             return [], False
 
@@ -22,18 +22,14 @@ class AllSatCoreFinder:
             return [], False
 
         out = []
-        max_vars = self.settings.max_vars
-        pos_cache_get = self.tester.compact_pos_covered.get
-        full_idx = pos_cache_get(canonicalise_prog_hash(prog, max_vars), -1)
+        same_pos_as = self.tester.cache.same_pos_as
 
         # loop through each body literal
         for redundant_literal in body:
             new_body = body - {redundant_literal}
             # If dropping this literal changed positive coverage, it cannot be implied by the rest of the body
-            if full_idx >= 0:
-                sub_idx = pos_cache_get(canonicalise_prog_hash(frozenset([(head, new_body)]), max_vars), -1)
-                if sub_idx >= 0 and sub_idx != full_idx:
-                    continue
+            if pos_covered is not None and not same_pos_as(frozenset([(head, new_body)]), pos_covered, tp):
+                continue
             allsat_cache, not_all_sat_cache = set(), set()
             out.extend(self.check_redundant_literal_aux(new_body, redundant_literal, allsat_cache, not_all_sat_cache, pruned_smaller=False))
 

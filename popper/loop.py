@@ -250,7 +250,7 @@ def build_constraints_noiseless(settings, tester, state, unsatcore_finder, allsa
         new_cons.extend(rec_cons)
         add_gen = add_gen or rec_add_gen
 
-    con_set, add_spec_, pruned_more_general_, add_to_combiner__ = check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg)
+    con_set, add_spec_, pruned_more_general_, add_to_combiner__ = check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg, test_result.pos_covered, tp)
     new_cons.extend(con_set)
     add_spec = add_spec or add_spec_
     pruned_more_general = pruned_more_general or pruned_more_general_
@@ -382,7 +382,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
         new_cons.extend(rec_cons)
         add_gen = add_gen or rec_add_gen
 
-    con_set, add_spec_, pruned_more_general_, add_to_combiner__ = check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg)
+    con_set, add_spec_, pruned_more_general_, add_to_combiner__ = check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg, pos_covered, tp)
     new_cons.extend(con_set)
     add_spec = add_spec or add_spec_
     pruned_more_general = pruned_more_general or pruned_more_general_
@@ -464,7 +464,7 @@ def check_recursive_redundancy(settings, tester, prog):
 
     return new_cons, add_gen
 
-def check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg):
+def check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned_more_general, has_neg, pos_covered=None, tp=-1):
     # check whether a rule contains an implied literal, .e.g even(A) -> int(A)
     # https://arxiv.org/pdf/2502.01232
 
@@ -472,7 +472,7 @@ def check_redundant_literals(settings, allsatcore_finder, prog, add_spec, pruned
     new_cons = []
     add_to_combiner_ = True
     with stats.duration('check_reducible1'):
-        xs, pruned_smaller = allsatcore_finder.check_redundant_literal(prog)
+        xs, pruned_smaller = allsatcore_finder.check_redundant_literal(prog, pos_covered, tp)
         if xs:
             # Any UNSAT constraint already bans this rule and its specialisations
             pruned_more_general = True

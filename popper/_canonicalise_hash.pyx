@@ -112,7 +112,7 @@ cdef unsigned long long _canonicalise_rule_hash(object rule, int max_vars) excep
 
 
 def canonicalise_rule_hash_cython(rule, int max_vars):
-    return _canonicalise_rule_hash(rule, max_vars)
+    return <long long>_canonicalise_rule_hash(rule, max_vars)
 
 
 def canonicalise_prog_hash_cython(prog, int max_vars):
@@ -121,6 +121,13 @@ def canonicalise_prog_hash_cython(prog, int max_vars):
     cdef object rule
     cdef object rule_hashes
     cdef object h
+
+    if len(prog) == 1:
+        for rule in prog:
+            rule_hash = _canonicalise_rule_hash(rule, max_vars)
+            prog_hash = mix_hash(0, rule_hash)
+            prog_hash = mix_hash(prog_hash, 1)
+            return <long long>final_mix(prog_hash)
 
     rule_hashes = []
     for rule in prog:
@@ -133,4 +140,4 @@ def canonicalise_prog_hash_cython(prog, int max_vars):
         prog_hash = mix_hash(prog_hash, <unsigned long long>h)
 
     prog_hash = mix_hash(prog_hash, <unsigned long long>len(rule_hashes))
-    return final_mix(prog_hash)
+    return <long long>final_mix(prog_hash)

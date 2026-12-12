@@ -3,22 +3,17 @@ from importlib import resources
 from janus_swi import query_once, consult
 from functools import cache, lru_cache
 from contextlib import contextmanager
-from . util import order_prog, prog_is_recursive, rule_is_recursive, calc_rule_size, calc_prog_size, format_rule, Literal, mdl_score, order_rule, canonicalise, canonicalise_prog_hash, has_valid_directions
+from . util import order_prog, prog_is_recursive, rule_is_recursive, calc_rule_size, calc_prog_size, format_rule, Literal, mdl_score, order_rule, canonicalise, has_valid_directions
 from . bkcons import deduce_neg_example_recalls
 from bitarray import frozenbitarray
 from bitarray.util import ones, zeros
 from itertools import combinations
 from typing import NamedTuple
 from . import logger
-import numpy as np
-from . compact_hash import CompactHashTable, IndexedInternPool
+from . prog_cache import ProgCache
 
 # MAXIMUM PROLOG INFERENCES FOR A RECURSIVE HYPOTHESIS
 EVAL_INFERENCE_LIMIT = 5000
-COMPACT_CACHE_EXPECTED_ENTRIES = 1_000_000
-
-def compact_capacity_for_entries(expected_entries):
-    return (expected_entries * 4) // 3 + 1
 
 # should be immutable
 class TestResult(NamedTuple):
@@ -142,20 +137,13 @@ class Tester():
         self.pos_examples_ = ones(self.num_pos)
         self.empty_pos_covered = frozenbitarray(self.num_pos)
         self.empty_neg_covered = frozenbitarray(self.num_neg)
-        compact_cache_capacity = compact_capacity_for_entries(COMPACT_CACHE_EXPECTED_ENTRIES)
-        self.compact_pos_covered = CompactHashTable(np.int32, compact_cache_capacity)
-        self.compact_prog_inconsistent = CompactHashTable(np.uint8, compact_cache_capacity)
-        self._intern_pool = IndexedInternPool()
+        store_bitarrays = not (settings.noisy or settings.recursion_enabled or settings.pi_enabled)
+        self.cache = ProgCache(settings, state, self.num_pos, self.empty_pos_covered, store_bitarrays=store_bitarrays)
 
-    def _store_pos_covered(self, prog_hash, pos_indices):
+    def _pos_bits(self, pos_indices):
         if not pos_indices:
-            idx = self._intern_pool.intern(self.empty_pos_covered)
-            self.compact_pos_covered[prog_hash] = idx
             return self.empty_pos_covered
-        pos_covered = frozen_bits_from_indices(self.num_pos, pos_indices)
-        idx = self._intern_pool.intern(pos_covered)
-        self.compact_pos_covered[prog_hash] = idx
-        return self._intern_pool.lookup(idx)
+        return frozen_bits_from_indices(self.num_pos, pos_indices)
 
     # main entry point for calling prolog without noise and we call this method for every program
     def test_prog(self, prog, prog_size=None, subsumer=None):
@@ -163,25 +151,21 @@ class Tester():
         subsumed = None
 
         if len(prog) > 1:
-            prog_hash = canonicalise_prog_hash(prog, self.settings.max_vars)
-            idx = self.compact_pos_covered.get(prog_hash, -1)
-            inc_cached = self.compact_prog_inconsistent.get(prog_hash) if self.num_neg > 0 else 0
-            need_pos = idx < 0
+            pos_covered = self.cache.get_pos(prog)
+            inc_cached = self.cache.get_inc(prog) if self.num_neg > 0 else False
+            need_pos = pos_covered is None
             need_neg = self.num_neg > 0 and inc_cached is None
             if need_pos or need_neg:
                 with self.using(prog):
                     if need_pos:
-                        pos_covered = self._store_pos_covered(prog_hash, query_once('pos_covered(S)')['S'])
-                    else:
-                        pos_covered = self._intern_pool.lookup(idx)
+                        pos_covered = self.cache.set_pos(prog, self._pos_bits(query_once('pos_covered(S)')['S']))
                     if need_neg:
                         inconsistent = query_once('inconsistent')['truth']
-                        self.compact_prog_inconsistent[prog_hash] = int(inconsistent)
+                        self.cache.set_inc(prog, inconsistent)
                     else:
-                        inconsistent = bool(inc_cached)
+                        inconsistent = inc_cached
             else:
-                pos_covered = self._intern_pool.lookup(idx)
-                inconsistent = bool(inc_cached)
+                inconsistent = inc_cached
             tp = pos_covered.count(1)
         else:
             pos_covered = self._test_prog_pos(prog)
@@ -303,10 +287,9 @@ class Tester():
         if self.num_neg == 0:
             return False
 
-        prog_hash = canonicalise_prog_hash(prog, self.settings.max_vars)
-        res = self.compact_prog_inconsistent.get(prog_hash)
+        res = self.cache.get_inc(prog)
         if res is not None:
-            return bool(res)
+            return res
 
         if len(prog) == 1:
             (rule,) = prog
@@ -316,7 +299,7 @@ class Tester():
         else:
             res = self._query_prog(prog, 'inconsistent')['truth']
 
-        self.compact_prog_inconsistent[prog_hash] = int(res)
+        self.cache.set_inc(prog, res)
         return res
 
     @lru_cache(50_000)
@@ -326,16 +309,14 @@ class Tester():
     # used by the unsat core checker to see if a rule is satisfiable
     def is_sat(self, prog):
 
-        prog_hash = canonicalise_prog_hash(prog, self.settings.max_vars)
-        idx = self.compact_pos_covered.get(prog_hash, -1)
-        if idx >= 0:
-            pos_covered = self._intern_pool.lookup(idx)
+        tp = self.cache.get_tp(prog)
+        if tp >= 0:
             if self.settings.noisy:
-                return pos_covered.count(1) > calc_prog_size(prog)
+                return tp > calc_prog_size(prog)
             if len(prog) == 1 and self.state.min_pos_coverage > 1:
-                return pos_covered.count(1) >= self.state.min_pos_coverage
+                return tp >= self.state.min_pos_coverage
             # Noiseless multi-rule queries only require one positive.
-            return pos_covered.any()
+            return tp > 0
 
         if len(prog) == 1:
             (rule,) = prog
@@ -369,8 +350,7 @@ class Tester():
         """
         bases = [rule for rule in prog if not rule_is_recursive(rule)]
         for base in bases:
-            idx = self.compact_pos_covered.get(canonicalise_prog_hash((base,), self.settings.max_vars), -1)
-            if idx >= 0 and self._intern_pool.lookup(idx).any():
+            if self.cache.get_tp((base,)) > 0:
                 return True
         if self.settings.datalog and bases and all(
             body and has_valid_directions((None, body), self.settings)
@@ -429,24 +409,20 @@ class Tester():
     # also called internally by test_prog_noisy
     def test_prog_all(self, prog):
         if len(prog) > 1:
-            prog_hash = canonicalise_prog_hash(prog, self.settings.max_vars)
-            idx = self.compact_pos_covered.get(prog_hash, -1)
-            need_pos = idx < 0
+            pos_covered = self.cache.get_pos(prog)
+            need_pos = pos_covered is None
             need_neg = self.num_neg > 0
             if need_pos or need_neg:
                 with self.using(prog):
                     if need_pos:
-                        pos_covered = self._store_pos_covered(prog_hash, query_once('pos_covered(S)')['S'])
-                    else:
-                        pos_covered = self._intern_pool.lookup(idx)
+                        pos_covered = self.cache.set_pos(prog, self._pos_bits(query_once('pos_covered(S)')['S']))
                     if need_neg:
                         neg_indices = query_once('neg_covered(S2)')['S2']
-                        self.compact_prog_inconsistent[prog_hash] = int(bool(neg_indices))
+                        self.cache.set_inc(prog, bool(neg_indices))
                         neg_covered = frozen_bits_from_indices(self.num_neg, neg_indices) if neg_indices else self.empty_neg_covered
                     else:
                         neg_covered = self.empty_neg_covered
             else:
-                pos_covered = self._intern_pool.lookup(idx)
                 neg_covered = self.empty_neg_covered
             return pos_covered, neg_covered
         pos_covered = self._test_prog_pos(prog)
@@ -455,19 +431,18 @@ class Tester():
 
     # ONLY CALLED BY THIS CLASS
     def _test_prog_pos(self, prog):
-        prog_hash = canonicalise_prog_hash(prog, self.settings.max_vars)
-        idx = self.compact_pos_covered.get(prog_hash, -1)
-        if idx >= 0:
-            return self._intern_pool.lookup(idx)
+        cached = self.cache.get_pos(prog)
+        if cached is not None:
+            return cached
 
         if len(prog) == 1:
             (rule,) = prog
             atom_str, body_str = self.parse_rule(rule)
-            pos_covered = query_once('find_pos_covered(R, S)', {'R': f'{atom_str}:-{body_str}'})['S']
+            pos_indices = query_once('find_pos_covered(R, S)', {'R': f'{atom_str}:-{body_str}'})['S']
         else:
-            pos_covered = self._query_prog(prog, 'pos_covered(S)')['S']
+            pos_indices = self._query_prog(prog, 'pos_covered(S)')['S']
 
-        return self._store_pos_covered(prog_hash, pos_covered)
+        return self.cache.set_pos(prog, self._pos_bits(pos_indices))
 
     # ONLY CALLED BY JOINER AND THIS CLASS
     def test_prog_neg(self, prog):

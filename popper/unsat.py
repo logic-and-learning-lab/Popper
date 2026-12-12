@@ -1,13 +1,13 @@
 # Code and idea from the paper: Andrew Cropper, Céline Hocquette: Learning Logic Programs by Finding Minimal Unsatisfiable Subprograms. ECAI 2024: 4295-4302
 
 from . import logger
-from . compact_hash import CompactHashSet
+from cykhash import Int64Set
 from . util import rule_is_recursive, prog_is_recursive, format_rule, SPECIALISATION, UNSAT, REDUNDANCY_CONSTRAINT1, REDUNDANCY_CONSTRAINT2, get_raw_prog, canonicalise, connected, head_connected, theory_subsumes, generalisations, has_valid_directions, canonicalise_prog_hash
 
 class UnsatCoreFinder:
     def __init__(self, settings, tester):
         self.settings = settings
-        self.seen_prog_hash = CompactHashSet()
+        self.seen_prog_hash = Int64Set()
         self.tester = tester
         self._seen_min_pos_coverage = tester.state.min_pos_coverage
 
@@ -43,7 +43,7 @@ class UnsatCoreFinder:
         threshold = self.tester.state.min_pos_coverage
         if threshold != self._seen_min_pos_coverage:
             # Previously sufficient coverage may now fail the threshold.
-            self.seen_prog_hash = CompactHashSet()
+            self.seen_prog_hash = Int64Set()
             self._seen_min_pos_coverage = threshold
         return self.explain_totally_incomplete_aux(prog, set(), set(), allow_headless=allow_headless)
 
