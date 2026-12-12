@@ -192,7 +192,7 @@ class CombinerSize:
             # M > max possible total size ensures minimising FN always takes priority.
             max_total_size = sum(ruleid_to_size.values()) if ruleid_to_size else 1
             M = max_total_size + 1
-            coverage_sum = sum(covered_vars[ex] for ex in range(self.tester.num_pos))
+            coverage_sum = cp_model.LinearExpr.Sum(list(covered_vars.values()))
             fn_expr = self.tester.num_pos - coverage_sum
             weighted_obj = M * fn_expr + total_size_expr
             if self.state.best_hypothesis_score:
@@ -275,7 +275,7 @@ class CombinerSize:
                 else:
                     cp_mod.Add(covered_var == 0)
 
-        total_size_expr = sum(rule_vars[k] * ruleid_to_size[k] for k in rule_vars)
+        total_size_expr = cp_model.LinearExpr.WeightedSum(list(rule_vars.values()), list(ruleid_to_size.values()))
 
         return cp_mod, rule_vars, ruleid_to_rule, ruleid_to_size, total_size_expr, covered_vars
 

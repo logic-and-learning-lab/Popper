@@ -12,7 +12,12 @@ setup(
             Extension(
                 "popper._canonicalise_hash",
                 ["popper/_canonicalise_hash.pyx"],
-            )
+            ),
+            Extension(
+                "popper._combiner_accel",
+                ["popper/_combiner_accel.pyx"],
+                extra_compile_args=["-O3"],
+            ),
         ],
         compiler_directives={"language_level": "3"},
     ),
