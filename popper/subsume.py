@@ -14,7 +14,6 @@ class SubsumeChecker:
         self.tester = tester
         self.state = state
         # self.pruned2 = set()
-        self._covers_too_few_true_cache = set()
         self._cached_success_sets = None
         self._cached_sizes = None
         self._cached_counts = None
@@ -179,17 +178,7 @@ class SubsumeChecker:
 
             inconsistent = self.tester.test_prog_inconsistent(prog)
 
-        if not self.settings.joiner:
-            key = (prog_size, pos_covered, inconsistent)
-            if key in self._covers_too_few_true_cache:
-                return True
-
-        res  = self.check_covers_too_few_v3(prog_size, pos_covered, inconsistent)
-
-        if res and not self.settings.joiner:
-            self._covers_too_few_true_cache.add(key)
-
-        return res
+        return self.check_covers_too_few_v3(prog_size, pos_covered, inconsistent)
 
     def _forced_propagation(
         self,
