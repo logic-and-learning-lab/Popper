@@ -144,3 +144,63 @@ def canonicalise_prog_hash_cython(prog, int max_vars):
 
     prog_hash = mix_hash(prog_hash, <unsigned long long>len(rule_hashes))
     return <long long>final_mix(prog_hash)
+
+
+cdef inline unsigned long long _hash_body_lit_atom(
+    object lit_tuple,
+    int* lookup,
+    int* next_var,
+    int max_vars,
+) except? 0:
+    cdef int i, v, mapped, arity
+    cdef Py_hash_t py_hash
+    cdef unsigned long long lit_hash
+    cdef object pred_obj = <object>PyTuple_GET_ITEM(lit_tuple, 0)
+    cdef object args_obj = <object>PyTuple_GET_ITEM(lit_tuple, 1)
+    cdef object var_obj
+
+    arity = <int>PyTuple_GET_SIZE(args_obj)
+    py_hash = PyObject_Hash(pred_obj)
+    if py_hash == -1 and PyErr_Occurred():
+        raise
+    lit_hash = mix_hash(<unsigned long long>py_hash, <unsigned long long>arity)
+
+    for i in range(arity):
+        var_obj = <object>PyTuple_GET_ITEM(args_obj, i)
+        v = <int>PyLong_AsLong(var_obj)
+        if v == -1 and PyErr_Occurred():
+            raise
+        if v < 0 or v >= max_vars:
+            raise ValueError(f"variable {v} out of range for max_vars={max_vars}")
+        mapped = lookup[v]
+        if mapped == -1:
+            mapped = next_var[0]
+            lookup[v] = mapped
+            next_var[0] = mapped + 1
+        lit_hash = mix_hash(lit_hash, <unsigned long long>mapped)
+
+    return final_mix(lit_hash)
+
+
+def canonicalise_body_lit_hash_cython(object body, object literal, int max_vars):
+    cdef int next_var = 0
+    cdef int lookup[128]
+    cdef Py_ssize_t body_len
+    cdef unsigned long long body_hash = 0
+    cdef unsigned long long target_hash
+    cdef object sorted_body
+    cdef object lit
+
+    if max_vars > 128 or max_vars < 0:
+        raise ValueError(f"max_vars must be between 0 and 128, got {max_vars}")
+
+    memset(lookup, -1, max_vars * sizeof(int))
+
+    body_len = len(body)
+    sorted_body = sorted(body) if body_len > 1 else body
+    for lit in sorted_body:
+        body_hash = mix_hash(body_hash, _hash_body_lit_atom(lit, lookup, &next_var, max_vars))
+
+    body_hash = mix_hash(body_hash, <unsigned long long>body_len)
+    target_hash = _hash_body_lit_atom(literal, lookup, &next_var, max_vars)
+    return <long long>final_mix(mix_hash(body_hash, target_hash))

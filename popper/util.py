@@ -17,6 +17,33 @@ else:
         h = _raw_canonicalise_prog_hash(prog, max_vars)
         return h if h < _s else h - _m
 
+if hasattr(_ch, 'canonicalise_body_lit_hash_cython'):
+    canonicalise_body_lit_hash = _ch.canonicalise_body_lit_hash_cython
+else:
+    def canonicalise_body_lit_hash(body, literal, max_vars):
+        lookup = {}
+        next_var = 0
+        mapped_body = []
+        for lit in (sorted(body) if len(body) > 1 else body):
+            args = []
+            for v in lit.arguments:
+                m = lookup.get(v)
+                if m is None:
+                    m = next_var
+                    lookup[v] = m
+                    next_var += 1
+                args.append(m)
+            mapped_body.append((lit.predicate, tuple(args)))
+        largs = []
+        for v in literal.arguments:
+            m = lookup.get(v)
+            if m is None:
+                m = next_var
+                lookup[v] = m
+                next_var += 1
+            largs.append(m)
+        return hash((tuple(mapped_body), (literal.predicate, tuple(largs))))
+
 class Literal(NamedTuple):
     predicate: str
     arguments: tuple

@@ -1,7 +1,7 @@
 # Code and idea from the paper: # Andrew Cropper, David M. Cerna: # Efficient rule induction by ignoring pointless rules. AAAI 2026.
 # allsay.py takes a rule and tries to identify literals implied by the other literals in the rule, e.g. in r = f(A):- int(A), even(A)  then even(A) implies int(A), so int(A) is redundant
 
-from popper.util import connected, has_valid_directions
+from popper.util import connected, has_valid_directions, canonicalise_body_lit_hash
 from cykhash import Int64Set
 
 
@@ -30,8 +30,11 @@ class AllSatCoreFinder:
             # If dropping this literal changed positive coverage, it cannot be implied by the rest of the body
             if not may_share_pos(frozenset([(head, new_body)]), pos_covered, tp):
                 continue
-            allsat_cache, not_all_sat_cache = set(), set()
-            out.extend(self.check_redundant_literal_aux(new_body, redundant_literal, allsat_cache, not_all_sat_cache, pruned_smaller=False))
+            allsat_cache, not_all_sat_cache, visited = set(), set(), {}
+            cores, _ = self.check_redundant_literal_aux(
+                new_body, redundant_literal, allsat_cache, not_all_sat_cache, visited, pruned_smaller=False
+            )
+            out.extend(cores)
 
         pruned_smaller = False
         new_out = []
@@ -43,55 +46,84 @@ class AllSatCoreFinder:
                 new_out.append(rule_body)
         return new_out, pruned_smaller
 
-    def check_redundant_literal_aux(self, body, literal, allsat_cache, not_all_sat_cache, pruned_smaller):
-        out = []
-
+    def check_redundant_literal_aux(self, body, literal, allsat_cache, not_all_sat_cache, visited, pruned_smaller):
         if not body:
-            return out
+            return [], False
 
         body_vars = {x for atom in body for x in atom.arguments}
         if not set(literal.arguments).issubset(body_vars):
-            return out
+            return [], False
 
-        key = hash((body, literal))
-        if key in self.seen_progs:
-            return out
-        self.seen_progs.add(key)
+        prev_visit = visited.get(body)
+        if prev_visit is not None:
+            return [], prev_visit
+
+        canon_key = canonicalise_body_lit_hash(body, literal, self.settings.max_vars)
+        if canon_key in self.seen_progs:
+            visited[body] = False
+            return [], False
 
         if not connected(body | {literal}):
+            out = []
+            any_skipped = False
             for atom in body:
-                new_body = body - {atom}
-                out.extend(self.check_redundant_literal_aux(new_body, literal, allsat_cache, not_all_sat_cache, True))
-            return out
+                c_out, c_skip = self.check_redundant_literal_aux(
+                    body - {atom}, literal, allsat_cache, not_all_sat_cache, visited, True
+                )
+                out.extend(c_out)
+                any_skipped = any_skipped or c_skip
+            flag = bool(out) or any_skipped
+            visited[body] = flag
+            if not flag:
+                self.seen_progs.add(canon_key)
+            return out, flag
 
         if any(body.issubset(seen_body) for seen_body in not_all_sat_cache):
-            return out
+            visited[body] = False
+            self.seen_progs.add(canon_key)
+            return [], False
 
         if any(seen_body.issubset(body) for seen_body in allsat_cache):
-            return out
+            visited[body] = True
+            return [], True
 
         if not has_valid_directions((None, body), self.settings):
             # Removing a literal can remove an unbound input requirement.
+            out = []
+            any_skipped = False
             for atom in body:
-                new_body = body - {atom}
-                out.extend(self.check_redundant_literal_aux(new_body, literal, allsat_cache, not_all_sat_cache, True))
-            return out
+                c_out, c_skip = self.check_redundant_literal_aux(
+                    body - {atom}, literal, allsat_cache, not_all_sat_cache, visited, True
+                )
+                out.extend(c_out)
+                any_skipped = any_skipped or c_skip
+            flag = bool(out) or any_skipped
+            visited[body] = flag
+            if not flag:
+                self.seen_progs.add(canon_key)
+            return out, flag
 
         if not self.tester.is_literal_redundant(body, literal):
             not_all_sat_cache.add(body)
-            return out
+            visited[body] = False
+            self.seen_progs.add(canon_key)
+            return [], False
 
         allsat_cache.add(body)
 
+        out = []
         for atom in body:
-            new_body = body - {atom}
-            out.extend(self.check_redundant_literal_aux(new_body, literal, allsat_cache, not_all_sat_cache, True))
+            c_out, _ = self.check_redundant_literal_aux(
+                body - {atom}, literal, allsat_cache, not_all_sat_cache, visited, True
+            )
+            out.extend(c_out)
 
+        visited[body] = True
         if out:
-            return out
+            return out, True
 
         to_prune = body | {literal}
-        return [(to_prune, pruned_smaller)]
+        return [(to_prune, pruned_smaller)], True
 
     def check_neg_reducible(self, prog):
         for rule in prog:
