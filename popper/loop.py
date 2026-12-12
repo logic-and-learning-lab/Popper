@@ -192,14 +192,14 @@ def build_constraints_noiseless(settings, tester, state, unsatcore_finder, allsa
                 if test_result.subsumed is False:
                     subsumed = False
                     # Already checked at prog_size; only the +1 inconsistent budget can still fire
-                    if test_result.inconsistent and not settings.all_opt:
+                    if test_result.inconsistent:
                         subsumed_by_two = subsumer.check_subsumed_by_two(pos_covered, prog_size + 1)
                     else:
                         subsumed_by_two = False
                 else:
                     subsumed = subsumer.check_subsumed(pos_covered, prog_size)
                     # An inconsistent rule needs at least one extra literal to become consistent
-                    sub2_budget = prog_size + (1 if test_result.inconsistent and not settings.all_opt else 0)
+                    sub2_budget = prog_size + (1 if test_result.inconsistent else 0)
                     subsumed_by_two = not subsumed and subsumer.check_subsumed_by_two(pos_covered, sub2_budget)
                 covers_too_few = False
                 if not subsumed and not subsumed_by_two:
@@ -340,19 +340,20 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
     if not too_few_tp and fp is not None:
         orig_spec_size_ = min([tp, fp + prog_size])
         spec_size_ = orig_spec_size_
-        # Any pool rule can stand in for a specialisation once size >= s0 + fp0 + missed + slack
+        # A known rule w can replace any specialisation of this rule whose size is at least size(w) + fp(w) + the positives of this rule that w misses
         if not add_spec and len(prog) == 1 and not (settings.recursion_enabled or settings.pi_enabled):
-            max_legal = min(settings.max_body + 1, state.max_literals)
-            spec_size_ = combine_helper.best_pool_spec_bound(pos_covered, tp, orig_spec_size_, max_legal)
+            max_rule_size = min(settings.max_body + 1, state.max_literals)
+            with stats.duration('spec_bound'):
+                spec_size_ = combine_helper.best_pool_spec_bound(pos_covered, tp, orig_spec_size_, max_rule_size)
         if spec_size_ <= prog_size:
             add_spec = True
             if spec_size_ < orig_spec_size_:
                 noisy_subsumed = True
         elif spec_size_ == prog_size + 1 and spec_size_ < orig_spec_size_:
             add_spec = True
-        elif len(prog) == 1 and spec_size_ < settings.max_body + 1 and spec_size_ < state.max_literals:
+        elif len(prog) == 1 and spec_size_ <= settings.max_body + 1 and spec_size_ <= state.max_literals:
             spec_size = spec_size_
-        elif len(prog) > 1 and spec_size_ < state.max_literals:
+        elif len(prog) > 1 and spec_size_ <= state.max_literals:
             spec_size = spec_size_
 
     if too_few_tp or too_many_fp or fp is None:
@@ -392,7 +393,7 @@ def build_constraints_noisy(settings, tester, state, unsatcore_finder, allsatcor
         if add_spec and not add_redund2:
             new_cons.append((SPECIALISATION, prog))
 
-        if not too_few_tp and not add_spec and spec_size and spec_size <= state.max_literals and (is_recursive or has_invention or spec_size <= settings.max_body):
+        if not too_few_tp and not add_spec and spec_size and spec_size <= state.max_literals and (is_recursive or has_invention or spec_size <= settings.max_body + 1):
             new_cons.append((SPECIALISATION, prog, spec_size))
             # seen_hyp_spec[fp + prog_size + mdl].append((prog, fn, fp))
 

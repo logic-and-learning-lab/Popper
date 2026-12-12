@@ -41,9 +41,6 @@ class Generator:
         self.cached_handles = {}
         self.pruned_sizes = set()
 
-
-        self.debug = defaultdict(set)
-
         # handles for rules that are minimal and unsatisfiable
         self.bad_handles = set()
         # new rules added to the solver, such as: seen(id):- head_literal(...), body_literal(...)
@@ -116,7 +113,7 @@ class Generator:
 
         encoding = '\n'.join(encoding)
 
-        solver = clingo.Control(['-Wnone'])
+        solver = clingo.Control(['--trans-ext=no', '-Wnone'])
         NUM_OF_LITERALS = """
         %%% External atom for number of literals in the program %%%%%
         #external size_in_literals(n).
@@ -273,28 +270,8 @@ class Generator:
             new_body = frozenset((True, pred, args) for pred, args in body)
             to_add.append((new_head, new_body))
 
-            if head_args[0] in self.debug:
-                print('wtf???')
-                print(head_args[0])
-                print('NEW', rule)
-                for x in self.debug[head_args[0]]:
-                    print('OLD', x)
-                assert(False)
-
-            # print(head_args[0])
-
             # ADD SEEN HANDLE
             self.seen_handles.add(head_args[0])
-
-        for rule in self.new_seen_rules:
-            # print(rule)
-            head, body = rule
-            head_pred, head_args = head
-            # new_head = (True, head_pred, head_args)
-            # new_body = frozenset((True, pred, args) for pred, args in body)
-            # to_add.append((new_head, new_body))
-            self.debug[head_args[0]].add(rule)
-
 
         with self.solver.backend() as backend:
             for head, body in to_add:
@@ -378,9 +355,9 @@ class Generator:
                 persist_cons.update(xs)
             elif con_type == REDUNDANCY_CONSTRAINT2:
                 if len(con_prog) == 1:
-                    xs = set(self.redundancy_constraint1(con_prog))
-                else:
-                    xs = set(self.build_specialisation_constraint3(con_prog))
+                    # always sent with REDUNDANCY_CONSTRAINT1, which adds the same nogoods
+                    continue
+                xs = set(self.build_specialisation_constraint3(con_prog))
                 new_cons.update(xs)
                 persist_cons.update(xs)
             elif con_type == TMP_ANDY:

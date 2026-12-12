@@ -70,12 +70,10 @@ Popper can learn from [noisy](https://arxiv.org/pdf/2308.09393.pdf) data with th
  - `--max-body N` maximum number of body literals in a rule (default: 10)
  - `--timeout N` maximum learning time in seconds (default: 3600)
  - `-v`, `-vv`, `-vvv` increase verbosity
- - `--nuwls` use the NuWLS solver (default: false)
 
 **Solvers**
 
-Popper uses the [CPSAT](https://drops.dagstuhl.de/storage/00lipics/lipics-vol280-cp2023/LIPIcs.CP.2023.3/LIPIcs.CP.2023.3.pdf) solver by default for its combine stage.
-Popper also supports the [NuWLS](https://ojs.aaai.org/index.php/AAAI/article/view/25505) anytime MaxSAT solver. You can download and compile this solver from the [MaxSAT 2023 evaluation](https://maxsat-evaluations.github.io/2023/descriptions.html) website. **We strongly recommend using  NuWLS** as it greatly improves the performance of Popper. To use them, ensure that the solver is available on your path.  See the [install solvers](solvers.md) file for help.
+Popper uses the [CPSAT](https://drops.dagstuhl.de/storage/00lipics/lipics-vol280-cp2023/LIPIcs.CP.2023.3/LIPIcs.CP.2023.3.pdf) solver for its combine stage.
 
 
 **Recursion**
@@ -125,6 +123,5 @@ Popper cannot learn with partial directions. If you provide them, you must provi
 **Performance tips**
 
 - Transform your BK to Datalog, which allows Popper to perform preprocessing on the BK
-- Try the NuWLS anytime solver
 - Use 7 variables or fewer
 - Avoid recursion and predicate invention

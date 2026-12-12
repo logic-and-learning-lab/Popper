@@ -20,6 +20,7 @@ class CompactHashTable:
         self._imask = cap - 1
         self._val_dtype = val_dtype
         self._keys = np.full(cap, _EMPTY, dtype=np.uint64)
+        self._keys_mv = memoryview(self._keys)
         self._vals = np.zeros(cap, dtype=val_dtype)
         self._has_empty_key = False
         self._empty_key_value = np.zeros((), dtype=val_dtype)[()]
@@ -30,50 +31,56 @@ class CompactHashTable:
         return self._size
 
     def __contains__(self, key):
-        ikey = int(np.uint64(key))
+        ikey = key if (type(key) is int and 0 <= key <= _EMPTY_INT) else int(np.uint64(key))
         if ikey == _EMPTY_INT:
             return self._has_empty_key
-        idx = ikey & self._imask
+        keys_mv = self._keys_mv
+        imask = self._imask
+        idx = ikey & imask
         while True:
-            k = int(self._keys[idx])
+            k = keys_mv[idx]
             if k == ikey:
                 return True
             if k == _EMPTY_INT:
                 return False
-            idx = (idx + 1) & self._imask
+            idx = (idx + 1) & imask
 
     def __getitem__(self, key):
-        ikey = int(np.uint64(key))
+        ikey = key if (type(key) is int and 0 <= key <= _EMPTY_INT) else int(np.uint64(key))
         if ikey == _EMPTY_INT:
             if self._has_empty_key:
                 return self._empty_key_value
             raise KeyError(key)
-        idx = ikey & self._imask
+        keys_mv = self._keys_mv
+        imask = self._imask
+        idx = ikey & imask
         while True:
-            k = int(self._keys[idx])
+            k = keys_mv[idx]
             if k == ikey:
                 return self._vals[idx]
             if k == _EMPTY_INT:
                 raise KeyError(key)
-            idx = (idx + 1) & self._imask
+            idx = (idx + 1) & imask
 
     def get(self, key, default=None):
-        ikey = int(np.uint64(key))
+        ikey = key if (type(key) is int and 0 <= key <= _EMPTY_INT) else int(np.uint64(key))
         if ikey == _EMPTY_INT:
             if self._has_empty_key:
                 return self._empty_key_value
             return default
-        idx = ikey & self._imask
+        keys_mv = self._keys_mv
+        imask = self._imask
+        idx = ikey & imask
         while True:
-            k = int(self._keys[idx])
+            k = keys_mv[idx]
             if k == ikey:
                 return self._vals[idx]
             if k == _EMPTY_INT:
                 return default
-            idx = (idx + 1) & self._imask
+            idx = (idx + 1) & imask
 
     def __setitem__(self, key, value):
-        ikey = int(np.uint64(key))
+        ikey = key if (type(key) is int and 0 <= key <= _EMPTY_INT) else int(np.uint64(key))
         if ikey == _EMPTY_INT:
             if not self._has_empty_key:
                 self._has_empty_key = True
@@ -85,11 +92,13 @@ class CompactHashTable:
         self._insert(ikey, value)
 
     def _insert(self, ikey, value):
-        idx = ikey & self._imask
+        keys_mv = self._keys_mv
+        imask = self._imask
+        idx = ikey & imask
         while True:
-            k = int(self._keys[idx])
+            k = keys_mv[idx]
             if k == _EMPTY_INT:
-                self._keys[idx] = ikey
+                keys_mv[idx] = ikey
                 self._vals[idx] = value
                 self._size += 1
                 self._array_size += 1
@@ -97,13 +106,14 @@ class CompactHashTable:
             if k == ikey:
                 self._vals[idx] = value
                 return
-            idx = (idx + 1) & self._imask
+            idx = (idx + 1) & imask
 
     def _resize(self):
         old_keys, old_vals = self._keys, self._vals
         self._cap <<= 1
         self._imask = self._cap - 1
         self._keys = np.full(self._cap, _EMPTY, dtype=np.uint64)
+        self._keys_mv = memoryview(self._keys)
         self._vals = np.zeros(self._cap, dtype=self._val_dtype)
         self._size = 1 if self._has_empty_key else 0
         self._array_size = 0

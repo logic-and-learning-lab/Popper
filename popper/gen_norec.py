@@ -44,16 +44,17 @@ class Generator:
         # deferred_cons[n] holds programs whose specialisation constraints apply from size n
         self.deferred_cons = defaultdict(list)
 
-        encoding = self._build_encoding(bkcons or [])
-        # frumpy keeps --trans-ext=no, whereas tweety's dynamic setting
-        # bloats 1 { body_literal(...) } M (over 10x clasp vars on connect4team)
-        solver = clingo.Control(['--configuration=frumpy', '--heuristic=Domain', '-Wnone'])
-        solver.configuration.solve.models = 0
-        solver.add('base', [], encoding)
-        solver.ground([('base', [])])
-        self.solver = solver
+        with stats.duration('init'):
+            encoding = self._build_encoding(bkcons or [])
+            # frumpy keeps --trans-ext=no, whereas tweety's dynamic setting
+            # bloats 1 { body_literal(...) } M (over 10x clasp vars on connect4team)
+            solver = clingo.Control(['--configuration=frumpy', '--heuristic=Domain', '-Wnone'])
+            solver.configuration.solve.models = 0
+            solver.add('base', [], encoding)
+            solver.ground([('base', [])])
+            self.solver = solver
 
-        self._build_caches()
+            self._build_caches()
 
     def _build_encoding(self, bkcons):
         encoding = []

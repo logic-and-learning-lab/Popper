@@ -93,7 +93,6 @@ class SubsumeChecker:
             # (and already adds >= 1 literal over new_prog), so bound checks can use search_depth directly.
             if (
                 not self.settings.joiner
-                and not self.settings.all_opt
                 and self.state.search_depth is not None
                 and new_prog_size < self.state.search_depth
             ):
@@ -228,17 +227,15 @@ class SubsumeChecker:
             covered_multiple = zeros(num_examples)
             
             # Efficiently compute which examples are covered exactly once vs multiple times
-            for size, coverage in current_affordable:
-                overlap = remaining_uncovered & coverage
-                if overlap.any():
-                    # If an example is already in covered_once, it now moves to covered_multiple
-                    covered_multiple |= (covered_once & overlap)
-                    # Mark all overlapping examples as covered at least once
-                    covered_once |= overlap
+            for _, coverage in current_affordable:
+                # If an example is already in covered_once, it now moves to covered_multiple
+                covered_multiple |= covered_once & coverage
+                # Mark all covered examples as covered at least once
+                covered_once |= coverage
                     
             # 1. PRUNING: Check for any example that CANNOT be covered by any affordable rule
             # If there's a bit set in remaining_uncovered that is NOT set in covered_once, it's impossible to cover.
-            if any_and(remaining_uncovered, ~covered_once):
+            if not subset(remaining_uncovered, covered_once):
                 return remaining_budget, remaining_uncovered, True, forced_count
                 
             # 2. PROPAGATION: Find examples covered by EXACTLY ONE rule
@@ -333,7 +330,7 @@ class SubsumeChecker:
         uncovered = self.tester.pos_examples_ & ~pos_covered
 
         # sorted_success_sets = sorted(self.state.success_sets.items(), key=lambda x: x[1])
-        sorted_success_sets, _, _ = self._get_sorted_success_sets()
+        sorted_success_sets, sizes, counts = self._get_sorted_success_sets()
 
         # NEW IDEA 2
         if not self.settings.joiner:
@@ -356,6 +353,8 @@ class SubsumeChecker:
             still_uncovered = uncovered.copy()
             min_uncovered_size = 0
             for cov, size in sorted_success_sets:
+                if size > space_remaining:
+                    break
                 if any_and(still_uncovered, cov):
                     min_uncovered_size = size
                     still_uncovered &= ~cov
@@ -378,7 +377,8 @@ class SubsumeChecker:
         # if with_forced:
         # affordable_all = sorted(((size, cov) for cov, size in self.state.success_sets.items() if size <= space_remaining), key=lambda x: x[0])
 
-        affordable_all = [(size, cov) for cov, size in sorted_success_sets if size <= space_remaining]
+        affordable_limit = bisect_right(sizes, space_remaining)
+        affordable_all = [(size, cov) for cov, size in sorted_success_sets[:affordable_limit]]
         new_budget, new_uncovered, pruned, forced_count = self._forced_propagation(space_remaining, uncovered, affordable_all)
 
         if pruned:
