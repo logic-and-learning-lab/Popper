@@ -62,24 +62,43 @@ class Tester():
         body_str = ','.join(format_literal_janus(lit) for lit in ordered_body)
         return atom_str, body_str
 
-    @lru_cache(50_000)
-    def parse_body(self, body):
-        return self.parse_rule((None, body))[1]
+    # the body as a Prolog query, e.g. 'p(_V0),q(_V0,_V1)'
+    def body_query_str(self, body):
+        return self._query_parts(body)[1]
 
-    @lru_cache(50_000)
-    def _body_info(self, body):
-        # Cache the ordered literal strings, full joined body, and the earliest
-        # literal index that binds each variable so is_neg_reducible can place
-        # `\+ literal` right after all of its arguments become ground.
+    # Query parts. Cached pieces of a body for building "B, \+ l" queries without re-joining strings.
+    # For a body ordered for Prolog, a tuple of four values:
+    #  - num_literals: the number of literals in the body
+    #  - body_str: the body as a Prolog query, literals joined by commas
+    #  - comma_positions: comma_positions[k] is the index in body_str of the comma before literal k
+    #  - first_use: first_use[v] is the position of the first literal that uses variable v, or -1 if none
+    # e.g. ordered body p(_V0), q(_V0,_V1) gives (2, 'p(_V0),q(_V0,_V1)', (0, 6), (0, 1))
+    # where the 0 in (0, 6) is a placeholder, as no comma comes before literal 0
+    # only ints, a string and tuples of ints: CPython's GC then stops tracking cached values,
+    # so 100k cache entries do not slow down every GC pass
+    @lru_cache(100_000)
+    def _query_parts(self, body):
         _, ordered_body = order_rule((None, body), self.settings)
-        literal_strs = tuple(format_literal_janus(lit) for lit in ordered_body)
-        full_body_str = ','.join(literal_strs)
-        var_first_bound_pos = {}
-        for idx, lit in enumerate(ordered_body):
-            for var in lit.arguments:
-                if var not in var_first_bound_pos:
-                    var_first_bound_pos[var] = idx
-        return literal_strs, full_body_str, var_first_bound_pos
+        literal_strs = [format_literal_janus(literal) for literal in ordered_body]
+        num_literals = len(literal_strs)
+        body_str = ','.join(literal_strs)
+
+        # position walks along body_str: to the end of each literal (its comma), then past the comma
+        comma_positions = [0]
+        position = 0
+        for literal_str in literal_strs[:-1]:
+            position += len(literal_str)
+            comma_positions.append(position)
+            position += 1
+
+        num_vars = 1 + max((var for literal in ordered_body for var in literal.arguments), default=-1)
+        first_use = [-1] * num_vars
+        for literal_position, literal in enumerate(ordered_body):
+            for var in literal.arguments:
+                if first_use[var] == -1:
+                    first_use[var] = literal_position
+
+        return num_literals, body_str, tuple(comma_positions), tuple(first_use)
 
     def __init__(self, settings, state):
         self.settings = settings
@@ -308,7 +327,7 @@ class Tester():
 
     @lru_cache(50_000)
     def is_body_sat(self, body):
-        return bool_query(self.parse_body(body))
+        return bool_query(self.body_query_str(body))
 
     # used by the unsat core checker to see if a rule is satisfiable
     def is_sat(self, prog):
@@ -364,44 +383,56 @@ class Tester():
             return False
         return None
 
-    # called by the allsat code
-    # tries to determine whether literal is implied by body for the negative examples
-    # AC: we do not cache as we can never see body + neg_literal again
-    def is_neg_reducible(self, body, literal):
-        full_body = body.union(self.neg_literal_set)
-        literal_str = format_literal_janus(literal)
+    # Not-literal query. The query "B, \+ l" with \+ l moved to the earliest point where
+    # every variable of l is bound, so Prolog rejects bad bindings before running the rest of B
+    # e.g. body p(_V0),q(_V0,_V1) and l = r(_V0) gives 'p(_V0), \+ r(_V0), q(_V0,_V1)'
+    # only sound on datalog tasks: elsewhere a bound variable may not be ground yet
+    def _not_literal_query(self, body, negated_literal):
+        negated_str = format_literal_janus(negated_literal)
+        num_literals, body_str, comma_positions, first_use = self._query_parts(body)
+        num_vars = len(first_use)
 
-        # only called on datalog tasks, so vars are ground once bound and `\+ literal` can move earlier
-        literal_strs, full_body_str, var_first_bound_pos = self._body_info(full_body)
-
-        # Find the earliest insertion point after all arguments of `literal` are bound.
-        num_literals = len(literal_strs)
+        # insert_pos is the number of body literals before \+ l: one past the latest first use
+        # of l's variables, or the end if some variable is unused (beyond num_vars counts as unused)
         insert_pos = 0
-        for var in literal.arguments:
-            first_pos = var_first_bound_pos.get(var)
-            if first_pos is None:
-                # Variable is not bound by the body; keep `\+ literal` at the end.
+        for var in negated_literal.arguments:
+            var_first_use = first_use[var] if var < num_vars else -1
+            if var_first_use == -1:
                 insert_pos = num_literals
                 break
-            if first_pos + 1 > insert_pos:
-                insert_pos = first_pos + 1
+            insert_pos = max(insert_pos, var_first_use + 1)
 
-        if insert_pos >= num_literals:
-            query = f'{full_body_str}, \\+ {literal_str}'
-        elif insert_pos == 0:
-            query = f'\\+ {literal_str}, {full_body_str}'
-        else:
-            prefix = ','.join(literal_strs[:insert_pos])
-            suffix = ','.join(literal_strs[insert_pos:])
-            query = f'{prefix}, \\+ {literal_str}, {suffix}'
+        if insert_pos == num_literals:
+            return f'{body_str}, \\+ {negated_str}'
+        if insert_pos == 0:
+            return f'\\+ {negated_str}, {body_str}'
+        comma = comma_positions[insert_pos]
+        return f'{body_str[:comma]}, \\+ {negated_str}, {body_str[comma + 1:]}'
 
-        return not bool_query(query)
+    # Definition (neg-reducible literal). A literal l is neg-reducible for a body B when
+    # the query `neg_fact(head vars), B, \+ l` fails, i.e. on every negative example every
+    # answer to B also makes l true, so l rules out no negative example
+    # neg_fact(_V0,..,_Vn) holds when _V0,..,_Vn are the arguments of a negative example
+    # e.g. l = int(_V0) is neg-reducible for B = {even(_V0)}
+    # called by the allsat code (REDUCIBLE_2), only on datalog tasks
+    # AC: the result is not cached as we never see body + neg_fact again
+    # (its query parts still enter the _query_parts cache)
+    def is_neg_reducible(self, body, literal):
+        full_body = body.union(self.neg_literal_set)
+        return not bool_query(self._not_literal_query(full_body, literal))
 
-    # called by the allsat code
-    # checks whether a literal is implied by the body
+    # Definition (redundant literal). A literal l is redundant in a body B when
+    # the query `B, \+ l` fails, i.e. every answer to B also makes l true
+    # e.g. l = int(_V0) is redundant in B = {even(_V0)}
+    # called by the allsat code (REDUCIBLE_1)
     def is_literal_redundant(self, body, literal):
-        q = f'{self.parse_body(body)}, \\+ {format_literal_janus(literal)}'
-        return not bool_query(q)
+        # \+ l moves earlier only on datalog tasks, where bound variables are ground
+        # a one-literal body gains nothing from moving it, so this is just a shortcut
+        if not self.settings.datalog or len(body) <= 1:
+            query = f'{self.body_query_str(body)}, \\+ {format_literal_janus(literal)}'
+        else:
+            query = self._not_literal_query(body, literal)
+        return not bool_query(query)
 
     # also called by the allsat code
     def diff_subs_single(self, literal):
