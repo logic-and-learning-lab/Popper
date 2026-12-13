@@ -7,9 +7,12 @@ from cpython.list cimport PyList_GET_ITEM
 from cpython.long cimport PyLong_AsLong
 from cpython.set cimport PySet_New, PySet_Add, PySet_Discard, PySet_Contains, PySet_GET_SIZE
 from cpython.tuple cimport PyTuple_GET_ITEM
+from bitarray import frozenbitarray
 
 cdef extern from *:
     int __builtin_popcountll(unsigned long long) nogil
+    int __builtin_ctzll(unsigned long long) nogil
+    int __builtin_clzll(unsigned long long) nogil
 
 
 cdef void _transpose_u64_tiled(
@@ -1180,3 +1183,1180 @@ cdef class SpecPoolScanner:
         if best_bound > max_rule_size:
             return current_bound
         return best_bound
+
+
+cdef inline uint64_t _rotl64(uint64_t x, int s) noexcept nogil:
+    return x if s == 0 else ((x << s) | (x >> (64 - s)))
+
+
+cdef inline Py_ssize_t _dom_pos_sigs_and_nz(
+    const uint64_t* pos_w, const uint64_t* valid_mask, Py_ssize_t Wp,
+    uint64_t* out_psig, uint64_t* out_pbar, Py_ssize_t* nz_idx, uint64_t* nz_mask,
+) noexcept nogil:
+    cdef Py_ssize_t w, kp = 0
+    cdef int sh
+    cdef uint64_t psig = 0, pbar = 0, pw, bw
+    for w in range(Wp):
+        sh = <int>((w * 19) & 63)
+        pw = pos_w[w]
+        if pw != 0:
+            psig |= _rotl64(pw, sh)
+            nz_idx[kp] = w
+            nz_mask[kp] = pw
+            kp += 1
+        bw = (~pw) & valid_mask[w]
+        if bw != 0:
+            pbar |= _rotl64(bw, sh)
+    out_psig[0] = psig
+    out_pbar[0] = pbar
+    return kp
+
+
+cdef inline Py_ssize_t _dom_neg_sig_and_nz(
+    const uint64_t* neg_w, Py_ssize_t Wn,
+    uint64_t* out_nsig, Py_ssize_t* nz_idx, uint64_t* nz_mask,
+) noexcept nogil:
+    cdef Py_ssize_t w, kn = 0
+    cdef uint64_t nsig = 0, nw
+    for w in range(Wn):
+        nw = neg_w[w]
+        if nw != 0:
+            nsig |= _rotl64(nw, <int>((w * 19) & 63))
+            nz_idx[kn] = w
+            nz_mask[kn] = nw
+            kn += 1
+    out_nsig[0] = nsig
+    return kn
+
+
+cdef inline void _dom_prepare_nz_rem(
+    Py_ssize_t k, Py_ssize_t* nz_idx, uint64_t* nz_mask, int* nz_pop, int* nz_rem,
+) noexcept nogil:
+    cdef Py_ssize_t i, j, idx_i
+    cdef uint64_t mask_i
+    cdef int pop_i, acc = 0
+    for i in range(k):
+        nz_pop[i] = __builtin_popcountll(nz_mask[i])
+    for i in range(1, k):
+        idx_i = nz_idx[i]; mask_i = nz_mask[i]; pop_i = nz_pop[i]
+        j = i - 1
+        while j >= 0 and nz_pop[j] < pop_i:
+            nz_idx[j + 1] = nz_idx[j]
+            nz_mask[j + 1] = nz_mask[j]
+            nz_pop[j + 1] = nz_pop[j]
+            j -= 1
+        nz_idx[j + 1] = idx_i; nz_mask[j + 1] = mask_i; nz_pop[j + 1] = pop_i
+    j = k - 1
+    while j >= 0:
+        nz_rem[j] = acc
+        acc += nz_pop[j]
+        j -= 1
+
+
+cdef inline void _transpose_64x64(const uint64_t* src, int n_valid, uint64_t* dst) noexcept nogil:
+    cdef uint64_t t[64]
+    cdef uint64_t masks[6]
+    cdef int i, k, st, step
+    cdef uint64_t mask, x, y
+    masks[0] = 0x00000000FFFFFFFFULL; masks[1] = 0x0000FFFF0000FFFFULL
+    masks[2] = 0x00FF00FF00FF00FFULL; masks[3] = 0x0F0F0F0F0F0F0F0FULL
+    masks[4] = 0x3333333333333333ULL; masks[5] = 0x5555555555555555ULL
+    for i in range(n_valid):
+        t[i] = src[i]
+    for i in range(n_valid, 64):
+        t[i] = 0
+    for st in range(6):
+        step = 32 >> st
+        mask = masks[st]
+        k = 0
+        while k < 64:
+            for i in range(k, k + step):
+                x = t[i]; y = t[i + step]
+                t[i] = (x & mask) | ((y & mask) << step)
+                t[i + step] = ((x >> step) & mask) | (y & (~mask))
+            k += step << 1
+    memcpy(dst, t, 64 * sizeof(uint64_t))
+
+
+cdef struct _DomHotBlock64:
+    int32_t max_tp
+    int32_t min_tp
+    int32_t n_slots
+    uint64_t live_mask
+    uint64_t tp_slice[31]
+    uint64_t psig_slice[64]
+    uint64_t pbar_slice[64]
+    uint64_t nsig_slice[64]
+
+
+cdef struct _DomColdMeta64:
+    int32_t tp[64]
+    int32_t wid[64]
+    uint64_t psig[64]
+    uint64_t pbar[64]
+    uint64_t nsig[64]
+
+
+cdef struct _DomSortItem:
+    int32_t tp
+    int32_t wid
+    uint64_t psig
+    uint64_t pbar
+    uint64_t nsig
+
+
+cdef struct _DomSubBkt:
+    Py_ssize_t n_live
+    Py_ssize_t n_blocks
+    Py_ssize_t n_sorted_blocks
+    Py_ssize_t cap_blocks
+    _DomHotBlock64* blocks
+    _DomColdMeta64* meta
+
+
+cdef struct _DomSizeGrp:
+    int fp_cap
+    int fp_words_cap
+    int max_fp_seen
+    uint64_t* active_fp_bits
+    int32_t* max_tp_by_fp
+    int32_t* min_tp_by_fp
+    _DomSubBkt* fp_bkts
+
+
+cdef struct _DomQueryCtx:
+    int tp_bits
+    bint use_pbar
+    bint exact_from_sigs
+    bint nz_ready
+    uint64_t q_psig
+    uint64_t q_pbar
+    uint64_t q_nsig
+    Py_ssize_t Wp_eff
+    Py_ssize_t Wn_eff
+    const uint64_t* pos_arena
+    const uint64_t* neg_arena
+    Py_ssize_t kp
+    Py_ssize_t* p_nz_idx
+    uint64_t* p_nz_mask
+    int* p_nz_pop
+    int* p_nz_rem
+    Py_ssize_t kn
+    Py_ssize_t* n_nz_idx
+    uint64_t* n_nz_mask
+    int* n_nz_pop
+    int* n_nz_rem
+
+
+cdef inline uint64_t _dom_tp_ge_mask(const _DomHotBlock64* blk, int thr, int tp_bits) noexcept nogil:
+    cdef uint64_t ge = ~(<uint64_t>0)
+    cdef int k
+    for k in range(tp_bits):
+        if (thr >> k) & 1:
+            ge &= blk.tp_slice[k]
+        else:
+            ge |= blk.tp_slice[k]
+    return ge
+
+
+cdef void _dom_sort_sub_nogil(
+    _DomSubBkt* sub, int fp1, int tp_bits,
+    int32_t* max_tp_by_fp, int32_t* min_tp_by_fp, int32_t* wid_loc, _DomSortItem* buf,
+) noexcept nogil:
+    cdef Py_ssize_t bi, nb = sub.n_blocks, n = 0, i, j, gap, nb_full, nb_new, base
+    cdef int slot, rem, k, tp_v, g_idx
+    cdef uint64_t m, bit_j
+    cdef _DomHotBlock64* blk
+    cdef _DomColdMeta64* mt
+    cdef _DomSortItem key
+    cdef int gaps[8]
+    gaps[0] = 701; gaps[1] = 301; gaps[2] = 132; gaps[3] = 57
+    gaps[4] = 23;  gaps[5] = 10;  gaps[6] = 4;   gaps[7] = 1
+
+    for bi in range(nb):
+        m = sub.blocks[bi].live_mask
+        mt = &sub.meta[bi]
+        while m != 0:
+            slot = __builtin_ctzll(m)
+            m &= m - 1
+            buf[n].tp = mt.tp[slot]; buf[n].wid = mt.wid[slot]
+            buf[n].psig = mt.psig[slot]; buf[n].pbar = mt.pbar[slot]; buf[n].nsig = mt.nsig[slot]
+            n += 1
+
+    if n == 0:
+        sub.n_blocks = 0; sub.n_sorted_blocks = 0
+        return
+
+    for g_idx in range(8):
+        gap = gaps[g_idx]
+        if gap >= n:
+            continue
+        for i in range(gap, n):
+            key = buf[i]
+            j = i
+            while j >= gap and buf[j - gap].tp < key.tp:
+                buf[j] = buf[j - gap]
+                j -= gap
+            buf[j] = key
+
+    nb_full = n >> 6
+    rem = <int>(n & 63)
+    nb_new = nb_full + (1 if rem > 0 else 0)
+
+    for bi in range(nb_full):
+        base = bi << 6
+        blk = &sub.blocks[bi]; mt = &sub.meta[bi]
+        blk.n_slots = 64
+        blk.max_tp = buf[base].tp
+        blk.min_tp = buf[base + 63].tp
+        blk.live_mask = ~(<uint64_t>0)
+        for slot in range(64):
+            mt.tp[slot] = buf[base + slot].tp; mt.wid[slot] = buf[base + slot].wid
+            mt.psig[slot] = buf[base + slot].psig; mt.pbar[slot] = buf[base + slot].pbar
+            mt.nsig[slot] = buf[base + slot].nsig
+            wid_loc[mt.wid[slot]] = ((<int32_t>bi) << 6) | slot
+        _transpose_64x64(mt.psig, 64, blk.psig_slice)
+        _transpose_64x64(mt.pbar, 64, blk.pbar_slice)
+        _transpose_64x64(mt.nsig, 64, blk.nsig_slice)
+
+    if rem > 0:
+        bi = nb_full
+        base = bi << 6
+        blk = &sub.blocks[bi]; mt = &sub.meta[bi]
+        memset(blk, 0, sizeof(_DomHotBlock64))
+        blk.n_slots = rem
+        blk.max_tp = buf[base].tp
+        blk.min_tp = buf[base + rem - 1].tp
+        blk.live_mask = ((<uint64_t>1) << rem) - 1
+        for slot in range(rem):
+            tp_v = buf[base + slot].tp
+            mt.tp[slot] = tp_v; mt.wid[slot] = buf[base + slot].wid
+            mt.psig[slot] = buf[base + slot].psig; mt.pbar[slot] = buf[base + slot].pbar
+            mt.nsig[slot] = buf[base + slot].nsig
+            wid_loc[mt.wid[slot]] = ((<int32_t>bi) << 6) | slot
+            bit_j = (<uint64_t>1) << slot
+            k = 0
+            while (tp_v >> k) != 0 and k < tp_bits:
+                if (tp_v >> k) & 1:
+                    blk.tp_slice[k] |= bit_j
+                k += 1
+        _transpose_64x64(mt.psig, rem, blk.psig_slice)
+        _transpose_64x64(mt.pbar, rem, blk.pbar_slice)
+        _transpose_64x64(mt.nsig, rem, blk.nsig_slice)
+
+    sub.n_blocks = nb_new
+    sub.n_sorted_blocks = nb_full
+    max_tp_by_fp[fp1] = buf[0].tp
+    min_tp_by_fp[fp1] = buf[n - 1].tp
+
+
+cdef void _dom_grp_free(_DomSizeGrp* g) noexcept nogil:
+    cdef int f
+    if g.fp_bkts != NULL:
+        for f in range(g.fp_cap):
+            free(g.fp_bkts[f].blocks); g.fp_bkts[f].blocks = NULL
+            free(g.fp_bkts[f].meta);   g.fp_bkts[f].meta = NULL
+        free(g.fp_bkts); g.fp_bkts = NULL
+    free(g.active_fp_bits); g.active_fp_bits = NULL
+    free(g.max_tp_by_fp);   g.max_tp_by_fp = NULL
+    free(g.min_tp_by_fp);   g.min_tp_by_fp = NULL
+    g.fp_cap = 0; g.fp_words_cap = 0; g.max_fp_seen = -1
+
+
+cdef void _dom_grp_ensure_fp(_DomSizeGrp* g, int fp_val) except *:
+    cdef int old_cap = g.fp_cap, new_cap, old_w, new_w, f
+    cdef _DomSubBkt* nb
+    cdef uint64_t* nbits
+    cdef int32_t* nmax
+    cdef int32_t* nmin
+    if fp_val < old_cap:
+        return
+    new_cap = 64 if old_cap == 0 else old_cap * 2
+    while new_cap <= fp_val:
+        new_cap *= 2
+    new_w = (new_cap + 63) // 64
+    old_w = g.fp_words_cap
+
+    nb = <_DomSubBkt*>realloc(g.fp_bkts, new_cap * sizeof(_DomSubBkt))
+    if nb == NULL:
+        raise MemoryError()
+    memset(nb + old_cap, 0, (new_cap - old_cap) * sizeof(_DomSubBkt))
+    g.fp_bkts = nb
+
+    nbits = <uint64_t*>realloc(g.active_fp_bits, new_w * sizeof(uint64_t))
+    if nbits == NULL:
+        raise MemoryError()
+    memset(nbits + old_w, 0, (new_w - old_w) * sizeof(uint64_t))
+    g.active_fp_bits = nbits
+
+    nmax = <int32_t*>realloc(g.max_tp_by_fp, new_cap * sizeof(int32_t))
+    if nmax == NULL:
+        raise MemoryError()
+    g.max_tp_by_fp = nmax
+
+    nmin = <int32_t*>realloc(g.min_tp_by_fp, new_cap * sizeof(int32_t))
+    if nmin == NULL:
+        raise MemoryError()
+    g.min_tp_by_fp = nmin
+
+    for f in range(old_cap, new_cap):
+        g.max_tp_by_fp[f] = -1
+        g.min_tp_by_fp[f] = 0x7FFFFFFF
+
+    g.fp_cap = new_cap
+    g.fp_words_cap = new_w
+
+
+# Exact check of |Q_a \ W_a| + |W_b \ Q_b| <= budget using sparse non-zero query words
+cdef inline bint _dom_exact_pair(
+    _DomQueryCtx* q,
+    int32_t wid,
+    int budget,
+    int w_b_card,
+    bint pass1,
+) noexcept nogil:
+    cdef Py_ssize_t p, ka, kb, Wa_eff, Wb_eff
+    cdef const Py_ssize_t* a_idx
+    cdef const uint64_t* a_mask
+    cdef const Py_ssize_t* b_idx
+    cdef const uint64_t* b_mask
+    cdef const int* b_rem
+    cdef const uint64_t* wa
+    cdef const uint64_t* wb
+    cdef int miss_a = 0, inter_b = 0
+
+    if not q.nz_ready:
+        if q.kp > 1:
+            _dom_prepare_nz_rem(q.kp, q.p_nz_idx, q.p_nz_mask, q.p_nz_pop, q.p_nz_rem)
+        elif q.kp == 1:
+            q.p_nz_rem[0] = 0
+        if q.kn > 1:
+            _dom_prepare_nz_rem(q.kn, q.n_nz_idx, q.n_nz_mask, q.n_nz_pop, q.n_nz_rem)
+        elif q.kn == 1:
+            q.n_nz_rem[0] = 0
+        q.nz_ready = True
+
+    if pass1:
+        ka = q.kp; a_idx = q.p_nz_idx; a_mask = q.p_nz_mask; Wa_eff = q.Wp_eff; wa = q.pos_arena + (<Py_ssize_t>wid) * Wa_eff
+        kb = q.kn; b_idx = q.n_nz_idx; b_mask = q.n_nz_mask; b_rem = q.n_nz_rem; Wb_eff = q.Wn_eff; wb = q.neg_arena + (<Py_ssize_t>wid) * Wb_eff
+    else:
+        ka = q.kn; a_idx = q.n_nz_idx; a_mask = q.n_nz_mask; Wa_eff = q.Wn_eff; wa = q.neg_arena + (<Py_ssize_t>wid) * Wa_eff
+        kb = q.kp; b_idx = q.p_nz_idx; b_mask = q.p_nz_mask; b_rem = q.p_nz_rem; Wb_eff = q.Wp_eff; wb = q.pos_arena + (<Py_ssize_t>wid) * Wb_eff
+
+    if budget == 0:
+        for p in range(ka):
+            if (a_mask[p] & (~wa[a_idx[p]])) != 0:
+                return False
+    else:
+        for p in range(ka):
+            miss_a += __builtin_popcountll(a_mask[p] & (~wa[a_idx[p]]))
+            if miss_a > budget:
+                return False
+
+    if w_b_card <= budget - miss_a:
+        return True
+    if kb == 0:
+        return False
+    for p in range(kb):
+        inter_b += __builtin_popcountll(b_mask[p] & wb[b_idx[p]])
+        if miss_a + w_b_card - inter_b - b_rem[p] > budget:
+            return False
+    return (miss_a + w_b_card - inter_b) <= budget
+
+
+# 64-way bit-parallel threshold filter across two 64-slice signature streams
+cdef inline uint64_t _dom_slice_filter64(
+    uint64_t cand,
+    int budget,
+    uint64_t bits1, const uint64_t* slices1, uint64_t inv1,
+    uint64_t bits2, const uint64_t* slices2, uint64_t inv2,
+) noexcept nogil:
+    cdef uint64_t m[16]
+    cdef uint64_t s, m0, m1
+    cdef int b, r
+    if budget == 0:
+        while (cand & (cand - 1)) != 0 and bits1 != 0:
+            b = __builtin_ctzll(bits1); bits1 &= bits1 - 1
+            cand &= slices1[b] ^ inv1
+        while (cand & (cand - 1)) != 0 and bits2 != 0:
+            b = __builtin_ctzll(bits2); bits2 &= bits2 - 1
+            cand &= slices2[b] ^ inv2
+        return cand
+    if budget == 1:
+        m0 = cand; m1 = cand
+        while (m1 & (m1 - 1)) != 0 and bits1 != 0:
+            b = __builtin_ctzll(bits1); bits1 &= bits1 - 1
+            s = slices1[b] ^ inv1
+            m1 = (m1 & s) | m0; m0 &= s
+        if m1 == 0:
+            return 0
+        while (m1 & (m1 - 1)) != 0 and bits2 != 0:
+            b = __builtin_ctzll(bits2); bits2 &= bits2 - 1
+            s = slices2[b] ^ inv2
+            m1 = (m1 & s) | m0; m0 &= s
+        return m1
+    if budget > 15:
+        return cand
+    for r in range(budget + 1):
+        m[r] = cand
+    while (m[budget] & (m[budget] - 1)) != 0 and bits1 != 0:
+        b = __builtin_ctzll(bits1); bits1 &= bits1 - 1
+        s = slices1[b] ^ inv1
+        for r in range(budget, 0, -1):
+            m[r] = (m[r] & s) | m[r - 1]
+        m[0] &= s
+    if m[budget] == 0:
+        return 0
+    while (m[budget] & (m[budget] - 1)) != 0 and bits2 != 0:
+        b = __builtin_ctzll(bits2); bits2 &= bits2 - 1
+        s = slices2[b] ^ inv2
+        for r in range(budget, 0, -1):
+            m[r] = (m[r] & s) | m[r - 1]
+        m[0] &= s
+    return m[budget]
+
+
+cdef inline bint _dom_verify_pass1(
+    _DomQueryCtx* q, const _DomHotBlock64* blk, const _DomColdMeta64* mt,
+    uint64_t cand, int slack, int fp1,
+) noexcept nogil:
+    cdef int slot, l1, l2
+    cdef uint64_t bits1 = (~q.q_pbar) if q.use_pbar else q.q_psig
+    cdef const uint64_t* sl1 = <const uint64_t*>blk.pbar_slice
+    if not q.use_pbar:
+        sl1 = <const uint64_t*>blk.psig_slice
+    cdef uint64_t inv1 = (~(<uint64_t>0)) if q.use_pbar else 0
+    cdef uint64_t bits2 = (~q.q_nsig) if fp1 > 0 else 0
+    cand = _dom_slice_filter64(cand, slack, bits1, sl1, inv1, bits2, blk.nsig_slice, ~(<uint64_t>0))
+    while cand != 0:
+        slot = __builtin_ctzll(cand); cand &= cand - 1
+        if slack == 0:
+            if (q.q_psig & (~mt.psig[slot])) != 0 or (mt.nsig[slot] & (~q.q_nsig)) != 0 or (mt.pbar[slot] & (~q.q_pbar)) != 0:
+                continue
+        else:
+            l1 = __builtin_popcountll(q.q_psig & (~mt.psig[slot]))
+            l2 = __builtin_popcountll(mt.pbar[slot] & (~q.q_pbar))
+            if l2 > l1:
+                l1 = l2
+            if l1 > slack or (fp1 > slack - l1 and l1 + __builtin_popcountll(mt.nsig[slot] & (~q.q_nsig)) > slack):
+                continue
+        if q.exact_from_sigs or _dom_exact_pair(q, mt.wid[slot], slack, fp1, True):
+            return True
+    return False
+
+
+cdef inline void _dom_verify_pass2(
+    _DomQueryCtx* q, const _DomHotBlock64* blk, const _DomColdMeta64* mt,
+    uint64_t cand, int slack_b, int32_t* out_wids, Py_ssize_t* n_del_ptr,
+) noexcept nogil:
+    cdef int slot, a1, l1, l2
+    cdef uint64_t bits2 = q.q_pbar if q.use_pbar else (~q.q_psig)
+    cdef const uint64_t* sl2 = <const uint64_t*>blk.pbar_slice
+    if not q.use_pbar:
+        sl2 = <const uint64_t*>blk.psig_slice
+    cdef uint64_t inv2 = 0 if q.use_pbar else (~(<uint64_t>0))
+    cand = _dom_slice_filter64(cand, slack_b, q.q_nsig, blk.nsig_slice, 0, bits2, sl2, inv2)
+    while cand != 0:
+        slot = __builtin_ctzll(cand); cand &= cand - 1
+        if slack_b == 0:
+            if (q.q_nsig & (~mt.nsig[slot])) != 0 or (mt.psig[slot] & (~q.q_psig)) != 0 or (q.q_pbar & (~mt.pbar[slot])) != 0:
+                continue
+        else:
+            a1 = __builtin_popcountll(q.q_nsig & (~mt.nsig[slot]))
+            l1 = __builtin_popcountll(mt.psig[slot] & (~q.q_psig))
+            l2 = __builtin_popcountll(q.q_pbar & (~mt.pbar[slot]))
+            if l2 > l1:
+                l1 = l2
+            if a1 + l1 > slack_b:
+                continue
+        if q.exact_from_sigs or _dom_exact_pair(q, mt.wid[slot], slack_b, mt.tp[slot], False):
+            out_wids[n_del_ptr[0]] = mt.wid[slot]
+            n_del_ptr[0] += 1
+
+
+cdef inline bint _dom_sub_pass1(_DomQueryCtx* q, const _DomSubBkt* sub, int min_tp, int slack, int fp1) noexcept nogil:
+    cdef Py_ssize_t bi, ns = sub.n_sorted_blocks, nb = sub.n_blocks
+    cdef int lo, hi, mid
+    cdef const _DomHotBlock64* blk
+    cdef const _DomColdMeta64* mt
+    cdef uint64_t cand
+
+    for bi in range(ns):
+        blk = &sub.blocks[bi]
+        if blk.max_tp < min_tp:
+            break
+        cand = blk.live_mask
+        if cand == 0:
+            continue
+        mt = &sub.meta[bi]
+        if blk.min_tp < min_tp:
+            lo = 0; hi = blk.n_slots
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                if mt.tp[mid] >= min_tp:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo == 0:
+                continue
+            if lo < 64:
+                cand &= ((<uint64_t>1) << lo) - 1
+            if cand == 0:
+                continue
+        if _dom_verify_pass1(q, blk, mt, cand, slack, fp1):
+            return True
+
+    for bi in range(ns, nb):
+        blk = &sub.blocks[bi]
+        if blk.max_tp < min_tp:
+            continue
+        cand = blk.live_mask
+        if cand == 0:
+            continue
+        if blk.min_tp < min_tp:
+            cand &= _dom_tp_ge_mask(blk, min_tp, q.tp_bits)
+            if cand == 0:
+                continue
+        if _dom_verify_pass1(q, blk, &sub.meta[bi], cand, slack, fp1):
+            return True
+    return False
+
+
+cdef inline void _dom_sub_pass2(
+    _DomQueryCtx* q, const _DomSubBkt* sub, int max_tp, int slack_b,
+    int32_t* out_wids, Py_ssize_t* n_del_ptr,
+) noexcept nogil:
+    cdef Py_ssize_t bi, ns = sub.n_sorted_blocks, nb = sub.n_blocks, blo, bhi, bmid
+    cdef int lo, hi, mid
+    cdef const _DomHotBlock64* blk
+    cdef const _DomColdMeta64* mt
+    cdef uint64_t cand
+
+    if ns > 0 and sub.blocks[ns - 1].min_tp <= max_tp:
+        blo = 0; bhi = ns
+        while blo < bhi:
+            bmid = (blo + bhi) >> 1
+            if sub.blocks[bmid].min_tp > max_tp:
+                blo = bmid + 1
+            else:
+                bhi = bmid
+        for bi in range(blo, ns):
+            blk = &sub.blocks[bi]
+            if blk.min_tp > max_tp:
+                continue
+            cand = blk.live_mask
+            if cand == 0:
+                continue
+            mt = &sub.meta[bi]
+            if blk.max_tp > max_tp:
+                lo = 0; hi = blk.n_slots
+                while lo < hi:
+                    mid = (lo + hi) >> 1
+                    if mt.tp[mid] > max_tp:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                if lo >= blk.n_slots:
+                    continue
+                cand &= (~(<uint64_t>0)) << lo
+                if cand == 0:
+                    continue
+            _dom_verify_pass2(q, blk, mt, cand, slack_b, out_wids, n_del_ptr)
+
+    for bi in range(ns, nb):
+        blk = &sub.blocks[bi]
+        if blk.min_tp > max_tp:
+            continue
+        cand = blk.live_mask
+        if cand == 0:
+            continue
+        if blk.max_tp > max_tp:
+            cand &= ~_dom_tp_ge_mask(blk, max_tp + 1, q.tp_bits)
+            if cand == 0:
+                continue
+        _dom_verify_pass2(q, blk, &sub.meta[bi], cand, slack_b, out_wids, n_del_ptr)
+
+
+cdef class DomPoolScanner:
+    """2D (size, fp)-partitioned, 64-witness vertical bit-sliced MDL dominance index.
+
+    - Stores rotated 64-bit partition signatures (psig, pbar_sig, nsig) transposed into
+      64-witness vertical bit-slices so 64 candidates are filtered simultaneously via
+      bitwise intersections (slack == 0) or a monotone shift register (slack >= 1)
+    - Appends new witnesses in O(1) into an unsorted tail block with bit-sliced tp range
+      masks; multi-block sub-buckets (>= 4 blocks) lazily tp-sort full 64-witness blocks
+      at geometric intervals so Pass 1 breaks early and Pass 2 binary-searches blocks
+    - Full positive and negative bitvectors live once in a flat wid-indexed row arena
+      and are read only for the < 0.1% signature survivors
+    """
+    cdef int num_pos
+    cdef int num_neg
+    cdef int half_pos
+    cdef int tp_bits
+    cdef Py_ssize_t pos_bytes
+    cdef Py_ssize_t neg_bytes
+    cdef Py_ssize_t Wp
+    cdef Py_ssize_t Wp_eff
+    cdef Py_ssize_t Wn
+    cdef Py_ssize_t Wn_eff
+    cdef bint pos_endian_known
+    cdef bint neg_endian_known
+    cdef uint8_t pos_tail_mask
+    cdef uint8_t neg_tail_mask
+    cdef uint64_t* pos_valid_mask
+
+    cdef int max_size_cap
+    cdef int max_size_seen
+    cdef _DomSizeGrp* groups
+
+    cdef dict hash_to_info
+    cdef list wid_to_hash
+    cdef Py_ssize_t n_wids
+    cdef Py_ssize_t cap_wids
+    cdef Py_ssize_t n_live_total
+    cdef Py_ssize_t n_free_wids
+    cdef int32_t* free_wids
+    cdef int32_t* wid_loc
+    cdef _DomSortItem* sort_buf
+    cdef uint64_t* pos_arena
+    cdef uint64_t* neg_arena
+
+    cdef object last_pos_obj
+    cdef object last_neg_obj
+    cdef uint64_t last_psig
+    cdef uint64_t last_pbar
+    cdef uint64_t last_nsig
+
+    cdef uint64_t* q_pos
+    cdef uint64_t* q_neg
+    cdef Py_ssize_t* p_nz_idx
+    cdef uint64_t* p_nz_mask
+    cdef int* p_nz_pop
+    cdef int* p_nz_rem
+    cdef Py_ssize_t* n_nz_idx
+    cdef uint64_t* n_nz_mask
+    cdef int* n_nz_pop
+    cdef int* n_nz_rem
+    cdef int32_t* del_wids
+    cdef Py_ssize_t cap_del
+
+    def __cinit__(self, int num_pos, int num_neg):
+        cdef int s, tb = 1
+        while tb < 31 and (1 << tb) <= num_pos:
+            tb += 1
+        self.num_pos = num_pos
+        self.num_neg = num_neg
+        self.half_pos = num_pos >> 1
+        self.tp_bits = tb
+        self.pos_bytes = (num_pos + 7) // 8
+        self.neg_bytes = (num_neg + 7) // 8
+        self.Wp = (self.pos_bytes + 7) // 8
+        self.Wp_eff = self.Wp if self.Wp > 0 else 1
+        self.Wn = (self.neg_bytes + 7) // 8
+        self.Wn_eff = self.Wn if self.Wn > 0 else 1
+        self.pos_endian_known = False
+        self.neg_endian_known = False
+        self.pos_tail_mask = 0xFF
+        self.neg_tail_mask = 0xFF
+        self.pos_valid_mask = <uint64_t*>calloc(self.Wp_eff, sizeof(uint64_t))
+
+        self.max_size_cap = 32
+        self.max_size_seen = -1
+        self.groups = <_DomSizeGrp*>calloc(self.max_size_cap, sizeof(_DomSizeGrp))
+        if self.groups == NULL or self.pos_valid_mask == NULL:
+            raise MemoryError()
+        for s in range(self.max_size_cap):
+            self.groups[s].max_fp_seen = -1
+
+        self.hash_to_info = {}
+        self.wid_to_hash = []
+        self.n_wids = 0
+        self.cap_wids = 512
+        self.n_live_total = 0
+        self.n_free_wids = 0
+        self.free_wids = <int32_t*>malloc(self.cap_wids * sizeof(int32_t))
+        self.wid_loc = <int32_t*>malloc(self.cap_wids * sizeof(int32_t))
+        self.sort_buf = <_DomSortItem*>malloc(self.cap_wids * sizeof(_DomSortItem))
+        self.pos_arena = <uint64_t*>malloc(self.cap_wids * self.Wp_eff * sizeof(uint64_t))
+        self.neg_arena = <uint64_t*>malloc(self.cap_wids * self.Wn_eff * sizeof(uint64_t))
+
+        self.last_pos_obj = None
+        self.last_neg_obj = None
+        self.last_psig = 0
+        self.last_pbar = 0
+        self.last_nsig = 0
+
+        self.q_pos = <uint64_t*>malloc(self.Wp_eff * sizeof(uint64_t))
+        self.q_neg = <uint64_t*>malloc(self.Wn_eff * sizeof(uint64_t))
+        self.p_nz_idx = <Py_ssize_t*>malloc(self.Wp_eff * sizeof(Py_ssize_t))
+        self.p_nz_mask = <uint64_t*>malloc(self.Wp_eff * sizeof(uint64_t))
+        self.p_nz_pop = <int*>malloc(self.Wp_eff * sizeof(int))
+        self.p_nz_rem = <int*>malloc(self.Wp_eff * sizeof(int))
+        self.n_nz_idx = <Py_ssize_t*>malloc(self.Wn_eff * sizeof(Py_ssize_t))
+        self.n_nz_mask = <uint64_t*>malloc(self.Wn_eff * sizeof(uint64_t))
+        self.n_nz_pop = <int*>malloc(self.Wn_eff * sizeof(int))
+        self.n_nz_rem = <int*>malloc(self.Wn_eff * sizeof(int))
+        self.cap_del = 256
+        self.del_wids = <int32_t*>malloc(self.cap_del * sizeof(int32_t))
+        if (
+            self.free_wids == NULL or self.wid_loc == NULL or self.sort_buf == NULL
+            or self.pos_arena == NULL or self.neg_arena == NULL
+            or self.q_pos == NULL or self.q_neg == NULL
+            or self.p_nz_idx == NULL or self.p_nz_mask == NULL or self.p_nz_pop == NULL or self.p_nz_rem == NULL
+            or self.n_nz_idx == NULL or self.n_nz_mask == NULL or self.n_nz_pop == NULL or self.n_nz_rem == NULL
+            or self.del_wids == NULL
+        ):
+            raise MemoryError()
+
+    def __dealloc__(self):
+        cdef int s
+        if self.groups != NULL:
+            for s in range(self.max_size_cap):
+                _dom_grp_free(&self.groups[s])
+            free(self.groups)
+        free(self.pos_valid_mask)
+        free(self.free_wids)
+        free(self.wid_loc)
+        free(self.sort_buf)
+        free(self.pos_arena)
+        free(self.neg_arena)
+        free(self.q_pos); free(self.q_neg)
+        free(self.p_nz_idx); free(self.p_nz_mask); free(self.p_nz_pop); free(self.p_nz_rem)
+        free(self.n_nz_idx); free(self.n_nz_mask); free(self.n_nz_pop); free(self.n_nz_rem)
+        free(self.del_wids)
+
+    cdef void _ensure_size_cap(self, int prog_size) except *:
+        cdef int old_cap = self.max_size_cap, new_cap, s
+        cdef _DomSizeGrp* ng
+        if prog_size < old_cap:
+            return
+        new_cap = old_cap * 2
+        while new_cap <= prog_size:
+            new_cap *= 2
+        ng = <_DomSizeGrp*>realloc(self.groups, new_cap * sizeof(_DomSizeGrp))
+        if ng == NULL:
+            raise MemoryError()
+        memset(ng + old_cap, 0, (new_cap - old_cap) * sizeof(_DomSizeGrp))
+        for s in range(old_cap, new_cap):
+            ng[s].max_fp_seen = -1
+        self.groups = ng
+        self.max_size_cap = new_cap
+
+    cdef void _ensure_wid_cap(self) except *:
+        cdef Py_ssize_t new_cap
+        cdef int32_t* pf
+        cdef int32_t* pw
+        cdef _DomSortItem* ps
+        cdef uint64_t* pp
+        cdef uint64_t* pn
+        if self.n_wids < self.cap_wids:
+            return
+        new_cap = self.cap_wids * 2
+        pf = <int32_t*>realloc(self.free_wids, new_cap * sizeof(int32_t))
+        if pf == NULL:
+            raise MemoryError()
+        self.free_wids = pf
+        pw = <int32_t*>realloc(self.wid_loc, new_cap * sizeof(int32_t))
+        if pw == NULL:
+            raise MemoryError()
+        self.wid_loc = pw
+        ps = <_DomSortItem*>realloc(self.sort_buf, new_cap * sizeof(_DomSortItem))
+        if ps == NULL:
+            raise MemoryError()
+        self.sort_buf = ps
+        pp = <uint64_t*>realloc(self.pos_arena, new_cap * self.Wp_eff * sizeof(uint64_t))
+        if pp == NULL:
+            raise MemoryError()
+        self.pos_arena = pp
+        pn = <uint64_t*>realloc(self.neg_arena, new_cap * self.Wn_eff * sizeof(uint64_t))
+        if pn == NULL:
+            raise MemoryError()
+        self.neg_arena = pn
+        self.cap_wids = new_cap
+
+    cdef inline void _unpack_pair(self, object pos_ba, object neg_ba, uint64_t* dst_pos, uint64_t* dst_neg) except *:
+        cdef object end_attr
+        cdef bint is_big
+        cdef uint8_t* vbytes
+        if not self.pos_endian_known:
+            end_attr = getattr(pos_ba, "endian", "big")
+            is_big = ((end_attr() if callable(end_attr) else end_attr) == "big")
+            self.pos_tail_mask = _tail_byte_mask(self.num_pos, is_big)
+            memset(self.pos_valid_mask, 0, self.Wp_eff * sizeof(uint64_t))
+            if self.pos_bytes > 0:
+                vbytes = <uint8_t*>self.pos_valid_mask
+                memset(vbytes, 0xFF, self.pos_bytes)
+                vbytes[self.pos_bytes - 1] = self.pos_tail_mask
+            self.pos_endian_known = True
+        _unpack_bitarray_u64(pos_ba, dst_pos, self.Wp_eff, self.pos_bytes, self.pos_tail_mask)
+        if not self.neg_endian_known and self.Wn > 0:
+            end_attr = getattr(neg_ba, "endian", "big")
+            is_big = ((end_attr() if callable(end_attr) else end_attr) == "big")
+            self.neg_tail_mask = _tail_byte_mask(self.num_neg, is_big)
+            self.neg_endian_known = True
+        _unpack_bitarray_u64(neg_ba, dst_neg, self.Wn_eff, self.neg_bytes, self.neg_tail_mask)
+
+    cdef void _ensure_del_cap(self, Py_ssize_t needed) except *:
+        cdef Py_ssize_t new_cap
+        cdef int32_t* p
+        if needed <= self.cap_del:
+            return
+        new_cap = self.cap_del * 2
+        while new_cap < needed:
+            new_cap *= 2
+        p = <int32_t*>realloc(self.del_wids, new_cap * sizeof(int32_t))
+        if p == NULL:
+            raise MemoryError()
+        self.del_wids = p
+        self.cap_del = new_cap
+
+    cpdef tuple check(self, int prog_size, object pos_covered, object neg_covered, int tp, int fp):
+        cdef int max_seen = self.max_size_seen
+        cdef Py_ssize_t n_del = 0, i, thresh
+        cdef int size1, slack, slack_b, lim_s, lo_s, fp_hi, fp_lo, fp1, dfp, min_tp, max_tp
+        cdef int bw, max_bw, bit
+        cdef uint64_t word_bits
+        cdef bint dominated = False
+        cdef _DomQueryCtx q
+        cdef _DomSizeGrp* grp
+        cdef _DomSubBkt* sub
+        cdef list local_delete
+
+        if self.n_live_total == 0 or max_seen < 0:
+            self.last_pos_obj = None
+            self.last_neg_obj = None
+            return (False, ())
+
+        self._unpack_pair(pos_covered, neg_covered, self.q_pos, self.q_neg)
+        if self.n_live_total > self.cap_del:
+            self._ensure_del_cap(self.n_live_total)
+
+        q.tp_bits = self.tp_bits
+        q.use_pbar = (tp > self.half_pos)
+        q.exact_from_sigs = (self.Wp <= 1 and self.Wn <= 1)
+        q.nz_ready = False
+        q.q_psig = 0; q.q_pbar = 0; q.q_nsig = 0
+        q.Wp_eff = self.Wp_eff
+        q.Wn_eff = self.Wn_eff
+        q.pos_arena = self.pos_arena
+        q.neg_arena = self.neg_arena
+        q.p_nz_idx = self.p_nz_idx; q.p_nz_mask = self.p_nz_mask
+        q.p_nz_pop = self.p_nz_pop; q.p_nz_rem = self.p_nz_rem
+        q.n_nz_idx = self.n_nz_idx; q.n_nz_mask = self.n_nz_mask
+        q.n_nz_pop = self.n_nz_pop; q.n_nz_rem = self.n_nz_rem
+        q.kp = 0; q.kn = 0
+
+        with nogil:
+            q.kp = _dom_pos_sigs_and_nz(
+                self.q_pos, self.pos_valid_mask, self.Wp, &q.q_psig, &q.q_pbar, q.p_nz_idx, q.p_nz_mask
+            )
+            if fp > 0:
+                q.kn = _dom_neg_sig_and_nz(self.q_neg, self.Wn, &q.q_nsig, q.n_nz_idx, q.n_nz_mask)
+
+            lim_s = prog_size if prog_size <= max_seen else max_seen
+            # Pass 1: size1 <= prog_size, fp1 descending from fp + slack down to 0
+            for size1 in range(0, lim_s + 1):
+                grp = &self.groups[size1]
+                if grp.max_fp_seen < 0:
+                    continue
+                slack = prog_size - size1
+                fp_hi = fp + slack
+                if fp_hi > grp.max_fp_seen:
+                    fp_hi = grp.max_fp_seen
+                bw = fp_hi >> 6
+                while bw >= 0:
+                    word_bits = grp.active_fp_bits[bw]
+                    if bw == (fp_hi >> 6) and (fp_hi & 63) < 63:
+                        word_bits &= ((<uint64_t>1) << ((fp_hi & 63) + 1)) - 1
+                    while word_bits != 0:
+                        bit = 63 - __builtin_clzll(word_bits)
+                        fp1 = (bw << 6) + bit
+                        word_bits ^= (<uint64_t>1) << bit
+                        dfp = fp1 - fp if fp1 > fp else 0
+                        min_tp = tp - (slack - dfp)
+                        if grp.max_tp_by_fp[fp1] < min_tp:
+                            continue
+                        sub = &grp.fp_bkts[fp1]
+                        if sub.n_blocks >= 4:
+                            thresh = (sub.n_sorted_blocks >> 1) + 1
+                            if thresh < 4:
+                                thresh = 4
+                            if sub.n_blocks - sub.n_sorted_blocks >= thresh:
+                                _dom_sort_sub_nogil(
+                                    sub, fp1, q.tp_bits, grp.max_tp_by_fp, grp.min_tp_by_fp, self.wid_loc, self.sort_buf
+                                )
+                                if grp.max_tp_by_fp[fp1] < min_tp:
+                                    continue
+                        dominated = _dom_sub_pass1(&q, sub, min_tp, slack, fp1)
+                        if dominated:
+                            break
+                    if dominated:
+                        break
+                    bw -= 1
+                if dominated:
+                    break
+
+            # Pass 2: size1 >= prog_size, fp1 >= max(0, fp - slack_b)
+            if not dominated:
+                lo_s = prog_size if prog_size >= 0 else 0
+                for size1 in range(lo_s, max_seen + 1):
+                    grp = &self.groups[size1]
+                    if grp.max_fp_seen < 0:
+                        continue
+                    slack_b = size1 - prog_size
+                    fp_lo = fp - slack_b
+                    if fp_lo < 0:
+                        fp_lo = 0
+                    if fp_lo > grp.max_fp_seen:
+                        continue
+                    max_bw = grp.max_fp_seen >> 6
+                    for bw in range(fp_lo >> 6, max_bw + 1):
+                        word_bits = grp.active_fp_bits[bw]
+                        if bw == (fp_lo >> 6) and (fp_lo & 63) > 0:
+                            word_bits &= (~(<uint64_t>0)) << (fp_lo & 63)
+                        while word_bits != 0:
+                            bit = __builtin_ctzll(word_bits)
+                            fp1 = (bw << 6) + bit
+                            word_bits &= word_bits - 1
+                            dfp = fp - fp1 if fp > fp1 else 0
+                            max_tp = tp + (slack_b - dfp)
+                            if max_tp < 0 or grp.min_tp_by_fp[fp1] > max_tp:
+                                continue
+                            sub = &grp.fp_bkts[fp1]
+                            if sub.n_blocks >= 4:
+                                thresh = (sub.n_sorted_blocks >> 1) + 1
+                                if thresh < 4:
+                                    thresh = 4
+                                if sub.n_blocks - sub.n_sorted_blocks >= thresh:
+                                    _dom_sort_sub_nogil(
+                                        sub, fp1, q.tp_bits, grp.max_tp_by_fp, grp.min_tp_by_fp, self.wid_loc, self.sort_buf
+                                    )
+                                    if grp.min_tp_by_fp[fp1] > max_tp:
+                                        continue
+                            _dom_sub_pass2(&q, sub, max_tp, slack_b, self.del_wids, &n_del)
+
+        if dominated:
+            self.last_pos_obj = None
+            self.last_neg_obj = None
+            return (True, ())
+        if isinstance(pos_covered, frozenbitarray) and isinstance(neg_covered, frozenbitarray):
+            self.last_pos_obj = pos_covered
+            self.last_neg_obj = neg_covered
+            self.last_psig = q.q_psig
+            self.last_pbar = q.q_pbar
+            self.last_nsig = q.q_nsig
+        else:
+            self.last_pos_obj = None
+            self.last_neg_obj = None
+        if n_del == 0:
+            return (False, ())
+        local_delete = []
+        for i in range(n_del):
+            local_delete.append(self.wid_to_hash[self.del_wids[i]])
+        return (False, local_delete)
+
+    cpdef void add_prog(self, object prog_hash, int prog_size, object pos_covered, object neg_covered, int tp, int fp):
+        cdef int32_t wid
+        cdef Py_ssize_t bi, new_bcap
+        cdef int slot, b, k
+        cdef bint need_new_block, have_sigs
+        cdef uint64_t bit_j, bits, psig = 0, pbar = 0, nsig = 0
+        cdef uint64_t* dst_pos
+        cdef uint64_t* dst_neg
+        cdef _DomSizeGrp* grp
+        cdef _DomSubBkt* sub
+        cdef _DomHotBlock64* blk
+        cdef _DomColdMeta64* mt
+        cdef _DomHotBlock64* nblks
+        cdef _DomColdMeta64* nmeta
+
+        if prog_size < 0 or fp < 0:
+            return
+
+        if prog_hash in self.hash_to_info:
+            self.remove_prog(prog_hash)
+
+        if prog_size >= self.max_size_cap:
+            self._ensure_size_cap(prog_size)
+        grp = &self.groups[prog_size]
+        if fp >= grp.fp_cap:
+            _dom_grp_ensure_fp(grp, fp)
+
+        sub = &grp.fp_bkts[fp]
+        need_new_block = (sub.n_blocks == sub.n_sorted_blocks or sub.blocks[sub.n_blocks - 1].n_slots == 64)
+        if need_new_block and sub.n_blocks == sub.cap_blocks:
+            new_bcap = 2 if sub.cap_blocks == 0 else sub.cap_blocks * 2
+            nblks = <_DomHotBlock64*>realloc(sub.blocks, new_bcap * sizeof(_DomHotBlock64))
+            if nblks == NULL:
+                raise MemoryError()
+            sub.blocks = nblks
+            nmeta = <_DomColdMeta64*>realloc(sub.meta, new_bcap * sizeof(_DomColdMeta64))
+            if nmeta == NULL:
+                raise MemoryError()
+            sub.meta = nmeta
+            sub.cap_blocks = new_bcap
+
+        if self.n_free_wids > 0:
+            wid = self.free_wids[self.n_free_wids - 1]
+        else:
+            self._ensure_wid_cap()
+            wid = <int32_t>self.n_wids
+        dst_pos = self.pos_arena + (<Py_ssize_t>wid) * self.Wp_eff
+        dst_neg = self.neg_arena + (<Py_ssize_t>wid) * self.Wn_eff
+        if pos_covered is self.last_pos_obj and neg_covered is self.last_neg_obj:
+            memcpy(dst_pos, self.q_pos, self.Wp_eff * sizeof(uint64_t))
+            memcpy(dst_neg, self.q_neg, self.Wn_eff * sizeof(uint64_t))
+            psig = self.last_psig
+            pbar = self.last_pbar
+            nsig = self.last_nsig
+            have_sigs = True
+        else:
+            self._unpack_pair(pos_covered, neg_covered, dst_pos, dst_neg)
+            have_sigs = False
+        self.last_pos_obj = None
+        self.last_neg_obj = None
+
+        if self.n_free_wids > 0:
+            self.n_free_wids -= 1
+            self.wid_to_hash[wid] = prog_hash
+        else:
+            self.wid_to_hash.append(prog_hash)
+            self.n_wids = wid + 1
+        self.hash_to_info[prog_hash] = (wid, prog_size, fp)
+        self.n_live_total += 1
+        if prog_size > self.max_size_seen:
+            self.max_size_seen = prog_size
+        if fp > grp.max_fp_seen:
+            grp.max_fp_seen = fp
+
+        if need_new_block:
+            bi = sub.n_blocks
+            blk = &sub.blocks[bi]; mt = &sub.meta[bi]
+            memset(blk, 0, sizeof(_DomHotBlock64))
+            blk.max_tp = -1
+            blk.min_tp = 0x7FFFFFFF
+            sub.n_blocks = bi + 1
+        else:
+            bi = sub.n_blocks - 1
+            blk = &sub.blocks[bi]; mt = &sub.meta[bi]
+
+        slot = blk.n_slots
+        self.wid_loc[wid] = ((<int32_t>bi) << 6) | slot
+
+        with nogil:
+            if not have_sigs:
+                _dom_pos_sigs_and_nz(
+                    dst_pos, self.pos_valid_mask, self.Wp, &psig, &pbar, self.p_nz_idx, self.p_nz_mask
+                )
+                if fp > 0:
+                    _dom_neg_sig_and_nz(dst_neg, self.Wn, &nsig, self.n_nz_idx, self.n_nz_mask)
+
+            bit_j = (<uint64_t>1) << slot
+            blk.n_slots = slot + 1
+            blk.live_mask |= bit_j
+            if tp > blk.max_tp:
+                blk.max_tp = tp
+            if tp < blk.min_tp:
+                blk.min_tp = tp
+            mt.tp[slot] = tp; mt.wid[slot] = wid
+            mt.psig[slot] = psig; mt.pbar[slot] = pbar; mt.nsig[slot] = nsig
+
+            k = 0
+            while (tp >> k) != 0 and k < self.tp_bits:
+                if (tp >> k) & 1:
+                    blk.tp_slice[k] |= bit_j
+                k += 1
+
+            bits = psig
+            while bits != 0:
+                b = __builtin_ctzll(bits); bits &= bits - 1
+                blk.psig_slice[b] |= bit_j
+
+            bits = pbar
+            while bits != 0:
+                b = __builtin_ctzll(bits); bits &= bits - 1
+                blk.pbar_slice[b] |= bit_j
+
+            bits = nsig
+            while bits != 0:
+                b = __builtin_ctzll(bits); bits &= bits - 1
+                blk.nsig_slice[b] |= bit_j
+
+            if tp > grp.max_tp_by_fp[fp]:
+                grp.max_tp_by_fp[fp] = tp
+            if tp < grp.min_tp_by_fp[fp]:
+                grp.min_tp_by_fp[fp] = tp
+            sub.n_live += 1
+            grp.active_fp_bits[fp >> 6] |= (<uint64_t>1) << (fp & 63)
+
+    cpdef void remove_prog(self, object prog_hash):
+        cdef tuple info = self.hash_to_info.pop(prog_hash, None)
+        cdef int32_t wid, loc
+        cdef int size1, fp1, slot, s, w
+        cdef Py_ssize_t bi, last_bi, penult, j
+        cdef uint64_t m
+        cdef _DomSizeGrp* grp
+        cdef _DomSubBkt* sub
+        cdef _DomHotBlock64* blk
+        if info is None:
+            return
+        wid = <int32_t>info[0]
+        loc = self.wid_loc[wid]
+        if loc < 0:
+            return
+        self.wid_loc[wid] = -1
+        self.wid_to_hash[wid] = None
+        self.free_wids[self.n_free_wids] = wid
+        self.n_free_wids += 1
+        self.n_live_total -= 1
+        size1 = <int>info[1]; fp1 = <int>info[2]
+        bi = loc >> 6; slot = loc & 63
+
+        grp = &self.groups[size1]
+        sub = &grp.fp_bkts[fp1]
+        blk = &sub.blocks[bi]
+        blk.live_mask &= ~((<uint64_t>1) << slot)
+        sub.n_live -= 1
+
+        if sub.n_live == 0:
+            sub.n_blocks = 0
+            sub.n_sorted_blocks = 0
+            grp.max_tp_by_fp[fp1] = -1
+            grp.min_tp_by_fp[fp1] = 0x7FFFFFFF
+            grp.active_fp_bits[fp1 >> 6] &= ~((<uint64_t>1) << (fp1 & 63))
+            if fp1 == grp.max_fp_seen:
+                w = fp1 >> 6
+                while w >= 0 and grp.active_fp_bits[w] == 0:
+                    w -= 1
+                grp.max_fp_seen = -1 if w < 0 else ((w << 6) + (63 - __builtin_clzll(grp.active_fp_bits[w])))
+            return
+
+        if blk.live_mask == 0:
+            if bi < sub.n_sorted_blocks:
+                for j in range(bi, sub.n_blocks - 1):
+                    sub.blocks[j] = sub.blocks[j + 1]
+                    sub.meta[j] = sub.meta[j + 1]
+                    m = sub.blocks[j].live_mask
+                    while m != 0:
+                        s = __builtin_ctzll(m); m &= m - 1
+                        self.wid_loc[sub.meta[j].wid[s]] = ((<int32_t>j) << 6) | s
+                sub.n_sorted_blocks -= 1
+                sub.n_blocks -= 1
+            else:
+                last_bi = sub.n_blocks - 1
+                if bi < last_bi:
+                    penult = last_bi - 1
+                    if bi < penult:
+                        sub.blocks[bi] = sub.blocks[penult]
+                        sub.meta[bi] = sub.meta[penult]
+                        m = sub.blocks[bi].live_mask
+                        while m != 0:
+                            s = __builtin_ctzll(m); m &= m - 1
+                            self.wid_loc[sub.meta[bi].wid[s]] = ((<int32_t>bi) << 6) | s
+                    sub.blocks[penult] = sub.blocks[last_bi]
+                    sub.meta[penult] = sub.meta[last_bi]
+                    m = sub.blocks[penult].live_mask
+                    while m != 0:
+                        s = __builtin_ctzll(m); m &= m - 1
+                        self.wid_loc[sub.meta[penult].wid[s]] = ((<int32_t>penult) << 6) | s
+                sub.n_blocks = last_bi
