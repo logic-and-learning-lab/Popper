@@ -20,6 +20,10 @@ setup(
                 ["popper/_canonicalise_hash.pyx"],
             ),
             Extension(
+                "popper._once_query",
+                ["popper/_once_query.pyx"],
+            ),
+            Extension(
                 "popper._combiner_accel",
                 ["popper/_combiner_accel.pyx"],
                 extra_compile_args=_accel_compile_args,
